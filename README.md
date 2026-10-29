@@ -1,14 +1,47 @@
-# KamaClaude S0 · 骨架与协议契约
+# KamaClaude S1 · Agent 最小闭环
 
-> CLI 和 daemon 通过真实 IPC 完成一次 ping/pong —— 在写第一个 Agent 之前，先立住系统边界。
+> 在已完善的 S0 通信骨架上，加入模型调用、文件读取工具和运行事件记录。
 
-[![Stage](https://img.shields.io/badge/Stage-S0-2563eb)](#)
+[![Stage](https://img.shields.io/badge/Stage-S1-2563eb)](#)
 ![Python](https://img.shields.io/badge/Python-3.12-3776ab)
 ![Protocol](https://img.shields.io/badge/Protocol-JSON--RPC%202.0-7c3aed)
 ![Transport](https://img.shields.io/badge/Transport-TCP%20NDJSON-0f766e)
 ![Windows](https://img.shields.io/badge/Windows-Ready-0078d4)
 
 ---
+
+## S1：执行一次 Agent 任务
+
+S1 的 `kama run` 在 CLI 进程内执行，流程是：目标 → 模型 → 工具 → 模型 → 最终答案。
+目前内置工具为 `read_file`；终端流式显示进度，每次运行的事件写入
+`runs/<run_id>/events.jsonl`。默认最多执行 20 轮。
+
+先在项目根目录执行 `uv sync` 同步共用的 `.venv`，再编辑本地 `.env`：
+
+```dotenv
+ANTHROPIC_API_KEY=你的密钥
+KAMA_LLM_DEFAULT_MODEL=claude-sonnet-4-6
+KAMA_MAX_STEPS=20
+# 使用兼容服务时填写服务提供的 Base URL；官方服务无需设置
+# ANTHROPIC_BASE_URL=https://api.example.com
+```
+
+密钥、地址和模型需要属于同一服务及可用令牌分组。保留已有 `.env`，无需覆盖它。
+
+Windows PowerShell：
+
+```powershell
+.\.venv\Scripts\kama.exe run --goal "请先调用 read_file 读取 README.md，再用中文总结项目用途和启动方式。"
+```
+
+macOS / Linux：
+
+```bash
+uv run kama run --goal "请先调用 read_file 读取 README.md，再用中文总结项目用途和启动方式。"
+```
+
+运行 Agent 无需启动 daemon。S0 的 `kama ping` 继续通过 TCP 连接独立运行的
+`kama-core`；S1 的 Agent 任务尚未接入该通道。以下保留 S0 的设计与验证说明。
 
 ## 为什么一开始就要拆 daemon
 

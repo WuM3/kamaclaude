@@ -35,6 +35,18 @@ def ping() -> None:
     cmd_ping(config)
 
 
+@app.command("run", help="Run an agent task")
+# 加载配置并在当前进程执行 Agent，仅在运行任务时加载模型依赖
+def run(
+    goal: Annotated[str, typer.Option("--goal", help="Goal for the agent to accomplish")],
+) -> None:
+    from kama_claude.cli.commands.run import cmd_run
+
+    config = get_config()
+    setup_logging(config)
+    cmd_run(goal, config)
+
+
 # CLI 主入口：由 Typer 解析参数并分发子命令
 def main() -> None:
     app(prog_name="kama")
