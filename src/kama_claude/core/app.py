@@ -45,13 +45,18 @@ class CoreApp:
 
         loop = asyncio.get_running_loop()
         shutdown = asyncio.Event()
-        loop.add_signal_handler(signal.SIGINT, shutdown.set)
-        loop.add_signal_handler(signal.SIGTERM, shutdown.set)
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, shutdown.set)
+            except NotImplementedError:
+                # Windows 事件循环不支持信号处理器，改用同步回调通知事件循环
+                signal.signal(sig, lambda _signum, _frame: loop.call_soon_threadsafe(shutdown.set))
 
-        await shutdown.wait()
-
-        logger.info("shutting down")
-        await server.stop()
+        try:
+            await shutdown.wait()
+        finally:
+            logger.info("shutting down")
+            await server.stop()
 
 
 # 同步入口：启动 CoreApp 事件循环
