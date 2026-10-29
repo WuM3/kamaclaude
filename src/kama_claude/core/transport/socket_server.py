@@ -10,6 +10,7 @@ from pydantic import BaseModel, ValidationError
 
 from kama_claude.core.bus.envelope import (
     INTERNAL_ERROR,
+    INVALID_PARAMS,
     INVALID_REQUEST,
     METHOD_NOT_FOUND,
     PARSE_ERROR,
@@ -26,6 +27,7 @@ _MAX_LINE_BYTES = 1 * 1024 * 1024  # 1 MB per frame
 
 
 class SocketServer:
+    # 保存监听地址和方法注册表
     def __init__(self, host: str, port: int) -> None:
         self._host = host
         self._port = port
@@ -46,6 +48,7 @@ class SocketServer:
         except (ConnectionRefusedError, OSError):
             pass
 
+        #真正启动监听
         self._server = await asyncio.start_server(
             self._handle_connection,
             host=self._host,
@@ -88,7 +91,8 @@ class SocketServer:
         while True:
             try:
                 line = await reader.readline()
-            except asyncio.LimitOverrunError:
+            except ValueError:
+                # StreamReader.readline() 会将超出行长限制转换为 ValueError。
                 await self._send(writer, make_error(None, INVALID_REQUEST, "Request too large"))
                 return
 
@@ -101,7 +105,7 @@ class SocketServer:
     async def _handle_line(self, line: bytes, writer: asyncio.StreamWriter) -> None:
         try:
             raw: Any = json.loads(line)
-        except json.JSONDecodeError as e:
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
             await self._send(writer, make_error(None, PARSE_ERROR, f"Parse error: {e}"))
             return
 
@@ -111,6 +115,7 @@ class SocketServer:
             await self._send(writer, make_error(None, INVALID_REQUEST, "Invalid Request", str(e)))
             return
 
+        #最重要的衔接
         handler = self._handlers.get(req.method)
         if handler is None:
             await self._send(
@@ -124,7 +129,7 @@ class SocketServer:
         except ValidationError as e:
             await self._send(
                 writer,
-                make_error(req.id, INVALID_REQUEST, "Invalid params", str(e)),
+                make_error(req.id, INVALID_PARAMS, "Invalid params", str(e)),
             )
             return
         except Exception as e:

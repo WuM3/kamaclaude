@@ -8,7 +8,7 @@ import time
 from typing import Any
 
 import kama_claude
-from kama_claude.core.bus.commands import PongResult
+from kama_claude.core.bus.commands import PingCommand, PongResult
 from kama_claude.core.config import get_config
 from kama_claude.core.logging_setup import setup_logging
 from kama_claude.core.transport.socket_server import SocketServer
@@ -17,13 +17,14 @@ logger = logging.getLogger(__name__)
 
 
 class CoreApp:
+    # 记录服务创建时间，供 ping 计算运行时长
     def __init__(self) -> None:
         self._start_time = time.monotonic()
 
     # 处理 core.ping 请求，返回服务版本、运行时长和接收时间
     async def _ping_handler(self, params: dict[str, Any]) -> PongResult:
-        client = params.get("client", "unknown")
-        logger.debug("ping from %s", client)
+        command = PingCommand.model_validate(params)
+        logger.debug("ping from %s", command.client)
         return PongResult(
             server_version=kama_claude.__version__,
             uptime_ms=int((time.monotonic() - self._start_time) * 1000),
@@ -49,8 +50,8 @@ class CoreApp:
             try:
                 loop.add_signal_handler(sig, shutdown.set)
             except NotImplementedError:
-                # Windows 事件循环不支持信号处理器，改用同步回调通知事件循环
-                signal.signal(sig, lambda _signum, _frame: loop.call_soon_threadsafe(shutdown.set))
+                # Windows 的 Ctrl+C 由 asyncio.run() 取消主任务，随后执行 finally。
+                pass
 
         try:
             await shutdown.wait()
@@ -61,4 +62,7 @@ class CoreApp:
 
 # 同步入口：启动 CoreApp 事件循环
 def run() -> None:
-    asyncio.run(CoreApp().run())
+    try:
+        asyncio.run(CoreApp().run())
+    except KeyboardInterrupt:
+        pass

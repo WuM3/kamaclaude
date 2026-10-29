@@ -6,7 +6,8 @@
 
 - TCP loopback `127.0.0.1:7437` (override via `KAMA_HOST` / `KAMA_PORT`)
 - Each message is one `\n`-terminated JSON line (NDJSON)
-- Commands use JSON-RPC 2.0; Events use a custom `kind=event` envelope
+- Commands use JSON-RPC 2.0; event models are placeholders in S0
+- Models use strict validation and reject unknown fields
 
 ## Commands
 
@@ -19,6 +20,7 @@
 
 ```json
 {
+  "additionalProperties": false,
   "properties": {
     "type": {
       "const": "core.ping",
@@ -62,6 +64,7 @@
 
 ```json
 {
+  "additionalProperties": false,
   "properties": {
     "server_version": {
       "title": "Server Version",
@@ -112,6 +115,7 @@
 
 ```json
 {
+  "additionalProperties": false,
   "properties": {
     "type": {
       "const": "core.started",

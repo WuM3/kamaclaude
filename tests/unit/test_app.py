@@ -1,0 +1,47 @@
+from __future__ import annotations
+
+import asyncio
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from kama_claude.core import app as app_module
+from kama_claude.core.app import CoreApp
+from kama_claude.core.config import KamaConfig
+from kama_claude.core.transport.socket_server import SocketServer
+
+
+# 主任务取消时仍关闭服务，并确认 ping 处理函数已注册
+async def test_run_registers_ping_and_stops_on_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started = asyncio.Event()
+
+    # 通知测试服务已完成启动，让取消发生在等待退出信号期间
+    async def start_server() -> str:
+        started.set()
+        return "127.0.0.1:7437"
+
+    server = MagicMock(spec=SocketServer)
+    server.start = AsyncMock(side_effect=start_server)
+    server.stop = AsyncMock()
+    monkeypatch.setattr(app_module, "SocketServer", lambda host, port: server)
+    monkeypatch.setattr(app_module, "get_config", KamaConfig)
+    monkeypatch.setattr(app_module, "setup_logging", lambda config: None)
+    monkeypatch.setattr(
+        asyncio.get_running_loop(),
+        "add_signal_handler",
+        MagicMock(side_effect=NotImplementedError),
+    )
+
+    app = CoreApp()
+    task = asyncio.create_task(app.run())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    server.register.assert_called_once_with("core.ping", app._ping_handler)
+    server.stop.assert_awaited_once()

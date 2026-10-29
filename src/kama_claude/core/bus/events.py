@@ -2,10 +2,12 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Discriminator
+from pydantic import Discriminator
+
+from kama_claude.core.bus.base import ProtocolModel
 
 
-class CoreStartedEvent(BaseModel):
+class CoreStartedEvent(ProtocolModel):
     type: Literal["core.started"] = "core.started"
     listen_addr: str  # e.g. "127.0.0.1:7437"
     version: str

@@ -2,15 +2,17 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Discriminator
+from pydantic import Discriminator
+
+from kama_claude.core.bus.base import ProtocolModel
 
 
-class PingCommand(BaseModel):
+class PingCommand(ProtocolModel):
     type: Literal["core.ping"] = "core.ping"
     client: str
 
 
-class PongResult(BaseModel):
+class PongResult(ProtocolModel):
     server_version: str
     uptime_ms: int
     received_at: str  # ISO 8601

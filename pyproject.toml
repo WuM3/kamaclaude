@@ -13,6 +13,7 @@ requires-python = ">=3.12,<3.13" # 仅支持 3.12 小版本范围，与 CI/类�
 dependencies = [
     "pydantic>=2.0",      # 数据校验与序列化（含 JSON 模型等）
     "python-dotenv>=1.0", # .env 文件解析
+    "typer>=0.12",        # CLI 参数解析与子命令
 ]
 
 # 安装后可在 PATH 中执行的入口：`kama` / `kama-core` / `kama-tui`

@@ -24,6 +24,15 @@ def test_ping_command_missing_client_raises() -> None:
         PingCommand.model_validate({})
 
 
+@pytest.mark.parametrize("uptime_ms", ["42", 42.0, True])
+# 严格模式拒绝将字符串、浮点数或布尔值隐式转换为运行毫秒数
+def test_pong_rejects_coerced_uptime(uptime_ms: object) -> None:
+    with pytest.raises(ValidationError):
+        PongResult.model_validate(
+            {"server_version": "0.0.1", "uptime_ms": uptime_ms, "received_at": "now"}
+        )
+
+
 def test_pong_result_roundtrip() -> None:
     pong = PongResult(server_version="0.0.1", uptime_ms=42, received_at="2026-05-11T00:00:00Z")
     pong2 = PongResult.model_validate(pong.model_dump())

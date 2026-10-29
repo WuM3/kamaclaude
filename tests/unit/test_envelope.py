@@ -34,6 +34,19 @@ def test_request_wrong_version_raises() -> None:
         JsonRpcRequest.model_validate({"jsonrpc": "1.0", "id": "1", "method": "x"})
 
 
+@pytest.mark.parametrize("params", [None, [], "client"])
+# 参数必须是 JSON 对象，不能以其他 JSON 类型代替
+def test_request_rejects_non_object_params(params: object) -> None:
+    with pytest.raises(ValidationError):
+        JsonRpcRequest.model_validate({"id": "1", "method": "core.ping", "params": params})
+
+
+# 严格模型拒绝未定义的协议字段，尽早发现拼写错误
+def test_request_rejects_extra_fields() -> None:
+    with pytest.raises(ValidationError):
+        JsonRpcRequest.model_validate({"id": "1", "method": "core.ping", "param": {}})
+
+
 def test_success_roundtrip() -> None:
     resp = JsonRpcSuccess(id="1", result={"key": "value"})
     resp2 = JsonRpcSuccess.model_validate_json(resp.model_dump_json())

@@ -13,6 +13,7 @@ from kama_claude.core.bus.events import CoreStartedEvent
 _OUTPUT_PATH = Path(__file__).parent.parent / "WIRE_PROTOCOL.md"
 
 
+# 根据模型生成字段表、JSON Schema 和可选示例
 def _model_section(name: str, model: type, example: dict | None = None) -> str:  # type: ignore[type-arg]
     schema = model.model_json_schema()  # type: ignore[attr-defined]
     props = schema.get("properties", {})
@@ -37,6 +38,7 @@ def _model_section(name: str, model: type, example: dict | None = None) -> str: 
     return f"### {name}\n{table}{schema_block}{example_block}"
 
 
+# 汇总 S0 传输约定、消息模型和标准错误码
 def generate() -> str:
     ping_req_example = {
         "jsonrpc": "2.0",
@@ -60,7 +62,8 @@ def generate() -> str:
         "## Transport\n\n",
         "- TCP loopback `127.0.0.1:7437` (override via `KAMA_HOST` / `KAMA_PORT`)\n",
         "- Each message is one `\\n`-terminated JSON line (NDJSON)\n",
-        "- Commands use JSON-RPC 2.0; Events use a custom `kind=event` envelope\n\n",
+        "- Commands use JSON-RPC 2.0; event models are placeholders in S0\n",
+        "- Models use strict validation and reject unknown fields\n\n",
         "## Commands\n\n",
         _model_section("PingCommand", PingCommand, ping_req_example),
         "\n",
@@ -79,6 +82,7 @@ def generate() -> str:
     return "".join(sections)
 
 
+# 生成协议文档，或检查已生成的文档是否与模型一致
 def main() -> None:
     parser = argparse.ArgumentParser(description="Generate WIRE_PROTOCOL.md")
     parser.add_argument("--check", action="store_true", help="Verify file matches generated output")
@@ -92,13 +96,13 @@ def main() -> None:
         if not output_path.exists():
             print(f"ERROR: {output_path} not found — run: make docs", file=sys.stderr)
             sys.exit(1)
-        if output_path.read_text() != content:
+        if output_path.read_text(encoding="utf-8") != content:
             print(f"ERROR: {output_path} out of sync with code — run: make docs", file=sys.stderr)
             sys.exit(1)
         print(f"OK: {output_path} is up to date.")
     else:
         output_path = Path(args.output)
-        output_path.write_text(content)
+        output_path.write_text(content, encoding="utf-8", newline="\n")
         print(f"Generated {output_path}")
 
 

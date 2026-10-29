@@ -2,29 +2,31 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import Field
+
+from kama_claude.core.bus.base import ProtocolModel
 
 
-class JsonRpcRequest(BaseModel):
+class JsonRpcRequest(ProtocolModel):
     jsonrpc: Literal["2.0"] = "2.0"
     id: str
     method: str
     params: dict[str, Any] = Field(default_factory=dict)
 
 
-class JsonRpcSuccess(BaseModel):
+class JsonRpcSuccess(ProtocolModel):
     jsonrpc: Literal["2.0"] = "2.0"
     id: str
     result: Any
 
 
-class JsonRpcErrorObject(BaseModel):
+class JsonRpcErrorObject(ProtocolModel):
     code: int
     message: str
     data: Any = None
 
 
-class JsonRpcError(BaseModel):
+class JsonRpcError(ProtocolModel):
     jsonrpc: Literal["2.0"] = "2.0"
     id: str | None = None
     error: JsonRpcErrorObject
