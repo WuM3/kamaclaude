@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
+from unittest.mock import patch
 
+import pytest
 from pydantic import BaseModel
 
 from kama_claude.core.config import KamaConfig
 from kama_claude.core.events.bus import EventBus
 from kama_claude.core.llm.types import LlmResponse, ToolCallBlock
+from kama_claude.core.loop import AgentLoop
 from kama_claude.core.runner import AgentRunner
 
 # --- mock provider -----------------------------------------------------------
@@ -153,3 +157,48 @@ async def test_run_id_embedded_in_started_event(tmp_path: Path) -> None:
     finished = next(e for e in events if e.type == "run.finished")  # type: ignore[attr-defined]
     assert started.run_id == finished.run_id  # type: ignore[attr-defined]
     assert len(started.run_id) > 0  # type: ignore[attr-defined]
+
+
+async def test_unexpected_loop_error_still_finishes_run(tmp_path: Path) -> None:
+    with patch.object(AgentLoop, "run", side_effect=RuntimeError("unexpected loop error")):
+        events = await _run(tmp_path=tmp_path)
+
+    finished = events[-1]
+    assert finished.type == "run.finished"  # type: ignore[attr-defined]
+    assert finished.status == "failed"  # type: ignore[attr-defined]
+    assert finished.reason == "runtime_error"  # type: ignore[attr-defined]
+    files = list(tmp_path.rglob("events.jsonl"))
+    persisted = [json.loads(line) for line in files[0].read_text(encoding="utf-8").splitlines()]
+    assert persisted[-1]["type"] == "run.finished"
+    assert persisted[-1]["reason"] == "runtime_error"
+
+
+async def test_cancelled_run_persists_closing_events_and_reraises(tmp_path: Path) -> None:
+    entered = asyncio.Event()
+
+    class WaitingProvider:
+        async def chat(
+            self,
+            messages: list[dict[str, object]],
+            tool_schemas: list[dict[str, object]],
+            bus: EventBus,
+            run_id: str,
+        ) -> LlmResponse:
+            entered.set()
+            await asyncio.Event().wait()
+            raise AssertionError("The waiting model call should have been cancelled")
+
+    runner = AgentRunner(_config(), provider=WaitingProvider(), runs_dir=tmp_path)
+    task = asyncio.create_task(runner.run("test goal"))
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    files = list(tmp_path.rglob("events.jsonl"))
+    events = [json.loads(line) for line in files[0].read_text(encoding="utf-8").splitlines()]
+    assert [e["type"] for e in events] == [
+        "run.started", "step.started", "step.finished", "run.finished",
+    ]
+    assert events[-1]["reason"] == "cancelled"
+    assert events[-1]["status"] == "failed"

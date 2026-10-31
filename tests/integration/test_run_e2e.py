@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 from dotenv import load_dotenv
 
-from kama_claude.core.config import KamaConfig
+from kama_claude.core.config import get_config
 from kama_claude.core.runner import AgentRunner
 
 # Load project .env so ANTHROPIC_API_KEY is available without going through get_config()
@@ -52,7 +52,8 @@ async def test_run_e2e_reads_file_and_succeeds(
     )
     runs_dir = tmp_path / "runs"
 
-    config = KamaConfig()
+    # 与 CLI 使用相同配置，尊重 .env 中的模型选择。
+    config = get_config()
     config.agent.max_steps = 5
 
     runner = AgentRunner(config, runs_dir=runs_dir)

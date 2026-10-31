@@ -66,7 +66,8 @@ class StdoutPrinter:
         elif isinstance(event, RunFinishedEvent):
             self._ensure_newline()
             elapsed = time.monotonic() - self._run_start
-            print(f"[run] {event.status}  {event.steps} steps  {elapsed:.1f}s")
+            reason = f"  reason={event.reason}" if event.reason else ""
+            print(f"[run] {event.status}  {event.steps} steps  {elapsed:.1f}s{reason}")
 
 
 # 执行 kama run --goal "..." 命令
@@ -74,6 +75,8 @@ def cmd_run(goal: str, config: KamaConfig) -> None:
     printer = StdoutPrinter()
     runner = AgentRunner(config, extra_handlers=[printer.handle])
     try:
-        asyncio.run(runner.run(goal))
+        context = asyncio.run(runner.run(goal))
     except KeyboardInterrupt:
         sys.exit(130)
+    if context.status != "success":
+        sys.exit(1)

@@ -193,6 +193,23 @@ async def test_llm_api_error_marks_failed() -> None:
     assert ctx.reason == "llm_error"
 
 
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_failed_step_still_publishes_finished(cancelled: bool) -> None:
+    error = asyncio.CancelledError() if cancelled else RuntimeError("api error")
+    provider = _MockProvider([], exc=error)
+    loop, bus = _make_loop(provider)
+    events = await _events(bus)
+    ctx = _ctx()
+
+    if cancelled:
+        with pytest.raises(asyncio.CancelledError):
+            await loop.run(ctx)
+    else:
+        await loop.run(ctx)
+
+    assert [e.type for e in events] == ["step.started", "step.finished"]  # type: ignore[attr-defined]
+
+
 async def test_step_started_and_finished_events_published() -> None:
     bus = EventBus()
     events = await _events(bus)

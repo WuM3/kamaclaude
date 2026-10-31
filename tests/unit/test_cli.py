@@ -113,3 +113,38 @@ def test_run_reads_file_and_persists_events(
     assert events[-1]["type"] == "run.finished"
     assert events[-1]["status"] == "success"
     assert events[-1]["steps"] == 2
+
+
+def test_failed_run_returns_nonzero_and_prints_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kama_claude.cli import main as cli_module
+    from kama_claude.core import runner as runner_module
+    from kama_claude.core.config import KamaConfig
+    from kama_claude.core.events.bus import EventBus
+    from kama_claude.core.llm.types import LlmResponse
+
+    class BrokenProvider:
+        async def chat(
+            self,
+            messages: list[dict[str, object]],
+            tool_schemas: list[dict[str, object]],
+            bus: EventBus,
+            run_id: str,
+        ) -> LlmResponse:
+            raise RuntimeError("model unavailable")
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli_module, "get_config", KamaConfig)
+    monkeypatch.setattr(cli_module, "setup_logging", lambda config: None)
+    monkeypatch.setattr(runner_module, "AnthropicProvider", lambda model: BrokenProvider())
+
+    result = CliRunner().invoke(app, ["run", "--goal", "test goal"])
+
+    assert result.exit_code == 1
+    assert "llm_error" in result.stdout
+    files = list((tmp_path / "runs").glob("*/events.jsonl"))
+    events = [json.loads(line) for line in files[0].read_text(encoding="utf-8").splitlines()]
+    assert [e["type"] for e in events] == [
+        "run.started", "step.started", "step.finished", "run.finished",
+    ]

@@ -45,7 +45,7 @@ async def _fail(
     return ToolResult(content=error_message, is_error=True, error_type=error_type)
 
 
-# 校验参数、限时调用工具、发布进度事件，返回 ToolResult（不抛异常）
+# 校验参数、限时调用工具并发布事件；普通工具错误转为结果，取消继续传播。
 async def invoke_tool(
     registry: ToolRegistry,
     tool_call: ToolCallBlock,

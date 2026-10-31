@@ -1,297 +1,196 @@
-# KamaClaude S1 · Agent 最小闭环
+# 🤖 KamaClaude · Stage S1
 
-> 在已完善的 S0 通信骨架上，加入模型调用、文件读取工具和运行事件记录。
+> 让 Agent 第一次真正运行起来 —— 模型调用、工具执行、消息回填、事件落盘和异常收尾组成完整闭环
 
-[![Stage](https://img.shields.io/badge/Stage-S1-2563eb)](#)
-![Python](https://img.shields.io/badge/Python-3.12-3776ab)
-![Protocol](https://img.shields.io/badge/Protocol-JSON--RPC%202.0-7c3aed)
-![Transport](https://img.shields.io/badge/Transport-TCP%20NDJSON-0f766e)
-![Windows](https://img.shields.io/badge/Windows-Ready-0078d4)
+<div align="center">
+
+[![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Asyncio](https://img.shields.io/badge/Async-asyncio-2E8B57)](https://docs.python.org/3/library/asyncio.html)
+[![Stage](https://img.shields.io/badge/Stage-s1-1F4B7A)](./docs/S1-Agent-Runtime.md)
+[![MaxSteps](https://img.shields.io/badge/max_steps-20-EA4AAA)](./docs/S1-Agent-Runtime.md#为什么默认最大步数是-20)
+
+**单进程闭环 · asyncio 驱动 · 八事件链路 · Prompt Caching 接入**
+
+</div>
 
 ---
 
-## S1：执行一次 Agent 任务
+## 📌 本分支：`stage/s1`
 
-S1 的 `kama run` 在 CLI 进程内执行，流程是：目标 → 模型 → 工具 → 模型 → 最终答案。
-目前内置工具为 `read_file`；终端流式显示进度，每次运行的事件写入
-`runs/<run_id>/events.jsonl`。默认最多执行 20 轮。
+基于 S0 项目骨架，**S1 完成 Agent 的第一次端到端可运行闭环**——用户给一个目标，Agent 调模型、执行工具、把结果交还模型、最终输出答案，并保存完整运行记录到 `events.jsonl`。这是 Agent 框架从"能启动"到"能干活"的关键跃迁。
 
-先在项目根目录执行 `uv sync` 同步共用的 `.venv`，再编辑本地 `.env`：
-
-```dotenv
-ANTHROPIC_API_KEY=你的密钥
-KAMA_LLM_DEFAULT_MODEL=claude-sonnet-4-6
-KAMA_MAX_STEPS=20
-# 使用兼容服务时填写服务提供的 Base URL；官方服务无需设置
-# ANTHROPIC_BASE_URL=https://api.example.com
+```
+S0 骨架（配置/日志/进程）  →  S1 第一次运行闭环（← 本分支）  →  S2 双进程 daemon/IPC  →  S3 自主规划 + Trace
 ```
 
-密钥、地址和模型需要属于同一服务及可用令牌分组。保留已有 `.env`，无需覆盖它。
+---
 
-Windows PowerShell：
+## 🎯 S1 核心一句话
 
-```powershell
-.\.venv\Scripts\kama.exe run --goal "请先调用 read_file 读取 README.md，再用中文总结项目用途和启动方式。"
-```
+> AgentLoop 驱动 **plan → observe → act** 的多轮循环：模型决定是否调用工具 → 程序执行工具并把结果写回消息历史 → 模型根据新信息继续决策，直到任务结束。
 
-macOS / Linux：
+---
 
-```bash
-uv run kama run --goal "请先调用 read_file 读取 README.md，再用中文总结项目用途和启动方式。"
-```
-
-运行 Agent 无需启动 daemon。S0 的 `kama ping` 继续通过 TCP 连接独立运行的
-`kama-core`；S1 的 Agent 任务尚未接入该通道。以下保留 S0 的设计与验证说明。
-
-## 为什么一开始就要拆 daemon
-
-普通脚手架把所有代码堆在一个进程里，AgentLoop、UI、工具执行全耦合。KamaClaude 在 S0 就先把 **CLI/TUI 前端** 和 **Core 守护进程** 拆开，通过 TCP loopback + JSON-RPC 2.0 通信。
-
-这个"看起来多写了 3 个文件"的决定，换来的是后面所有能力都不用推倒重来：
-
-| 能力 | 直接受益 |
-|------|---------|
-| TUI 实时渲染 | 复用 IPC 事件订阅通道，不用另开 WebSocket |
-| 权限审批 | 通过 IPC 事件推到前端，daemon 不阻塞 |
-| Trace 回放 | daemon 记录完整请求/响应，前端只读 |
-| 多客户端 | CLI、TUI、未来 Web 前端共用同一个 core |
-| Windows 兼容 | TCP loopback 跨平台，不依赖 Unix Socket |
-
-## 架构
-
-```mermaid
-flowchart TD
-    subgraph Client["CLI 进程"]
-        CLI["kama CLI<br/>Typer 子命令"]
-        PING["kama ping<br/>发送 JSON-RPC 请求"]
-        VERSION["kama --version"]
-    end
-
-    subgraph IPC["TCP loopback :7437"]
-        direction LR
-        REQ["NDJSON 行<br/>{jsonrpc:'2.0', id:'cli-1', method:'core.ping', params:{...}}"]
-        RESP["NDJSON 行<br/>{jsonrpc:'2.0', id:'cli-1', result:{...}}"]
-    end
-
-    subgraph Daemon["kama-core 守护进程"]
-        APP["CoreApp.run()<br/>SIGINT/SIGTERM 优雅退出"]
-        SOCK["SocketServer<br/>TCP + NDJSON framing"]
-        ROUTER["Command Router<br/>method → handler"]
-        PING_H["core.ping handler<br/>返回 version + uptime + received_at"]
-    end
-
-    PING -->|"asyncio.open_connection()"| REQ
-    REQ --> SOCK
-    SOCK -->|"Pydantic 校验"| ROUTER
-    ROUTER --> PING_H
-    PING_H --> RESP
-    RESP --> PING
-
-    classDef client fill:#fef3c7,stroke:#d97706,color:#78350f;
-    classDef ipc fill:#f1f5f9,stroke:#475569,color:#1e293b;
-    classDef daemon fill:#eff6ff,stroke:#2563eb,color:#172554;
-    class CLI,PING,VERSION client;
-    class REQ,RESP ipc;
-    class APP,SOCK,ROUTER,PING_H daemon;
-```
-
-## IPC 协议：JSON-RPC 2.0 over NDJSON
-
-S0 选择 **TCP + 换行分隔 JSON** 作为传输层，**JSON-RPC 2.0** 作为消息层 —— 两层解耦，每行一个完整 JSON 对象，天然支持流式。
-
-### 协议规范
-
-| 项目 | 值 |
-|------|---|
-| 传输 | TCP loopback (`127.0.0.1:7437`，可配置) |
-| 帧分隔 | 换行符 `\n`（NDJSON） |
-| 单帧上限 | 1 MB（`_MAX_LINE_BYTES`） |
-| 协议版本 | JSON-RPC 2.0 |
-| 校验 | Pydantic v2 strict model |
-| 支持平台 | Windows / macOS / Linux（TCP 跨平台） |
-
-### 请求/响应示例
-
-**请求**（客户端发送）：
-
-```json
-{"jsonrpc":"2.0","id":"cli-1","method":"core.ping","params":{"client":"cli/0.0.1"}}
-```
-
-**成功响应**（daemon 返回）：
-
-```json
-{"jsonrpc":"2.0","id":"cli-1","result":{"server_version":"0.0.1","uptime_ms":42,"received_at":"2026-10-02T08:00:00+00:00"}}
-```
-
-**错误响应**（daemon 返回）：
-
-```json
-{"jsonrpc":"2.0","id":"cli-1","error":{"code":-32601,"message":"Method not found: agent.run","data":null}}
-```
-
-### 标准错误码
-
-| Code | 常量 | 含义 |
-|------|------|------|
-| -32700 | `PARSE_ERROR` | JSON 解析失败 |
-| -32600 | `INVALID_REQUEST` | 请求格式不符合 JSON-RPC 规范 |
-| -32601 | `METHOD_NOT_FOUND` | 未注册该 method |
-| -32602 | `INVALID_PARAMS` | handler 抛参数校验异常 |
-| -32603 | `INTERNAL_ERROR` | handler 内部异常 |
-
-所有请求/响应体都先经过 Pydantic model 校验 —— 脏数据根本到不了 handler。
-
-### Ping Roundtrip 时序
+## 🏗️ S1 整体架构
 
 ```mermaid
 sequenceDiagram
-    participant C as kama ping
-    participant S as SocketServer
-    participant H as ping_handler
+    participant U as 用户
+    participant CLI as CLI
+    participant AG as AgentRunner
+    participant AL as AgentLoop
+    participant PR as LLMProvider
+    participant TR as ToolRegistry
+    participant EB as EventBus
+    participant EV as events.jsonl
 
-    C->>S: asyncio.open_connection(127.0.0.1:7437)
-    C->>C: 构造 JSON-RPC 请求
-    C->>S: 写入 NDJSON 行 + drain()
-    S->>S: readline() → json.loads() → Pydantic 校验
-    S->>H: handler(params)
-    H-->>S: PongResult(server_version, uptime_ms, received_at)
-    S->>S: model_dump_json() + "\n"
-    S-->>C: readline()
-    C->>C: json.loads() → Pydantic 校验 → 打印 pong + latency
+    U->>CLI: kama run --goal "..."
+    CLI->>AG: run(goal)
+    AG->>EB: run.started
+    AG->>AL: run(context)
+    loop 每一个 step
+        AL->>EB: step.started
+        AL->>PR: chat(messages, tools)
+        PR-->>EB: llm.token / llm.usage
+        PR-->>AL: text + tool_calls + stop_reason
+        AL->>AL: 记录 assistant 消息
+        alt stop_reason == tool_use
+            AL->>TR: invoke_tool(...)
+            TR-->>EB: tool.call_*
+            TR-->>AL: ToolResult
+            AL->>AL: 记录 tool_result
+        end
+        AL->>EB: step.finished
+    end
+    AG->>EB: run.finished
+    EB-->>EV: 实时打印并持久化
 ```
 
-## 核心设计
+五个核心组件：
 
-### 1. Pydantic 驱动的类型安全
+| 组件 | 职责 |
+|------|------|
+| `ExecutionContext` | 保存消息历史、步数、运行状态（Agent 的工作记忆） |
+| `AgentLoop` | 驱动每一轮模型调用和工具执行 |
+| `LLMProvider` | 屏蔽模型 SDK 细节，返回统一 `LlmResponse` |
+| `ToolRegistry` / `invoke_tool` | 暴露工具定义并安全执行 |
+| `EventBus` | 把执行过程广播给终端和事件文件 |
 
-不是裸 dict 互发 —— 每个命令和响应都是严格的 Pydantic model：
+---
+
+## 🧠 关键机制速览
+
+### AgentLoop 核心循环
 
 ```python
-# bus/envelope.py
-class JsonRpcRequest(BaseModel):
-    jsonrpc: Literal["2.0"] = "2.0"
-    id: str
-    method: str
-    params: dict[str, Any] = Field(default_factory=dict)
-
-# bus/commands.py
-class PingCommand(BaseModel):
-    type: Literal["core.ping"] = "core.ping"
-    client: str
-
-class PongResult(BaseModel):
-    server_version: str
-    uptime_ms: int
-    received_at: str  # ISO 8601
+while not context.is_done():
+    context.step += 1
+    publish(step_started)
+    response = await provider.chat(context.messages, tool_schemas)
+    context.add_assistant_message(response)          # 先记录模型回复
+    if response.stop_reason == "tool_use":
+        for tool_call in response.tool_calls:
+            result = await invoke_tool(tool_call)
+            context.add_tool_result(...)              # 再追加工具结果
+    if response.stop_reason == "end_turn":
+        context.mark_success()
+    elif context.step >= context.max_steps:           # 保险丝：默认 20
+        context.mark_failed("exceeded_max_steps")
+    publish(step_finished)
 ```
 
-handler 抛 `ValidationError` → 自动变成 `-32602 Invalid params` 返回给客户端。
+> ⚠️ **顺序很重要**：必须先存模型的 `assistant(tool_use)`，再追加 `user(tool_result)`。否则消息历史里会出现"没有请求来源的工具结果"。
 
-### 2. Method 注册模式
+### 消息协议
 
-```python
-# core/app.py
-server = SocketServer(config.host, config.port)
-server.register("core.ping", self._ping_handler)
+```text
+user:      总结 README.md
+assistant: 我要调用 read_file, tool_use_id=tool_01      ← tool_use 请求
+user:      tool_01 的结果是 README 内容                  ← tool_result 写回
+assistant: 最终总结                                      ← end_turn
 ```
 
-`register(method, handler)` 把 method 字符串映射到 async handler，S1+ 直接继续 `server.register("agent.run", ...)` 就行。
-
-### 3. 优雅退出 + Windows 兼容
-
-```python
-try:
-    loop.add_signal_handler(signal.SIGINT, shutdown.set)
-    loop.add_signal_handler(signal.SIGTERM, shutdown.set)
-except NotImplementedError:
-    # Windows relies on asyncio.run() cancelling the task on Ctrl+C.
-    pass
-```
-
-Linux/macOS 用 `SIGINT/SIGTERM`，Windows 靠 `KeyboardInterrupt` —— 双端都能优雅停服。
-
-### 4. 端口冲突检测
-
-```python
-# core/transport/socket_server.py
-async def start(self) -> str:
-    try:
-        _r, w = await asyncio.open_connection(self._host, self._port)
-        w.close()
-        raise SystemExit(f"core already running at {self._host}:{self._port}")
-    except (ConnectionRefusedError, OSError):
-        pass
-    # 端口空着 → 启动 server
-```
-
-启动前先探测端口，已被占用直接退出，避免静默起第二个 daemon。
-
-## 文件结构
+### 事件链
 
 ```
-src/kama_claude/
-├── cli/
-│   ├── main.py              ← Typer 入口，kama ping / kama --version
-│   └── commands/
-│       ├── ping.py          ← cmd_ping() + async _ping() 客户端
-│       └── version.py       ← 打印 __version__
-├── core/
-│   ├── app.py               ← CoreApp.run() daemon 启动 + 信号处理
-│   ├── config.py            ← get_config() 环境变量 + TOML 加载
-│   ├── logging_setup.py     ← setup_logging()
-│   ├── runs.py              ← Run 元信息骨架
-│   ├── bus/
-│   │   ├── envelope.py      ← JsonRpcRequest/Success/Error Pydantic models
-│   │   ├── commands.py      ← PingCommand + PongResult + Command 判别联合
-│   │   └── events.py        ← 事件类型占位
-│   └── transport/
-│       └── socket_server.py ← SocketServer：TCP + NDJSON framing + handler 路由
-└── tui/                     ← 目录占位，S2 开始填充
-
-tests/
-├── conftest.py
-├── unit/
-│   ├── test_app.py              ← CoreApp handler 注册 + 生命周期
-│   ├── test_commands_events.py  ← PingCommand/PongResult 序列化
-│   └── test_config_env.py       ← 配置加载 + 环境变量覆盖
-└── integration/
-    └── test_ping_roundtrip.py   ← 启动 server → 发 ping → 收 pong → 断连
+run.started → step.started → llm.model_selected → llm.token × N → llm.usage
+           → tool.call_started → tool.call_finished/failed
+           → step.finished → run.finished
 ```
 
-## 验证步骤
+---
+
+## 🧪 运行验证
 
 ```bash
-# 终端 1：启动 daemon
-uv run kama-core
-# 预期输出：kama-core 0.0.1 listening addr=127.0.0.1:7437
+# 正常完成（两步闭环）
+uv run kama run --goal "总结 README.md 的主要章节"
 
-# 终端 2：验证连通
-uv run kama ping
-# 预期输出：pong server=0.0.1 uptime=XXXms latency=XXms
+# 工具失败后恢复（模型换策略）
+uv run kama run --goal "读取 missing-file.md；如果文件不存在，请明确说明"
 
-uv run kama --version
-# 预期输出：0.0.1
 
-# 跑测试
-uv run pytest tests/ -v
+
+
+
+
+
+$eventFile = ".\runs\20261030-165803-b66513\events.jsonl"
+
+# 查看完整事件链，格式化显示
+python -X utf8 -m json.tool --json-lines --no-ensure-ascii $eventFile
+
+# 单独查看 usage
+Get-Content -LiteralPath $eventFile -Encoding UTF8 |
+    ForEach-Object { $_ | ConvertFrom-Json } |
+    Where-Object { $_.type -eq "llm.usage" } |
+    Format-List
 ```
 
-## 下一个阶段
+---
 
-S0 立住了 CLI ↔ daemon 的系统边界。从 S1 开始，**AgentLoop、ToolRegistry、EventBus** 全部搬进 daemon，CLI 和 TUI 变成纯前端 —— 同一份 IPC 协议继续用，架构不改。
+## 🗂️ S1 新增/修改的关键文件
 
-## 分支导航
+| 文件 | 职责 |
+|------|------|
+| `src/kama_claude/core/loop.py` | **AgentLoop.run()** — 整个 S1 的核心循环 |
+| `src/kama_claude/core/runner.py` | **AgentRunner** — 组装依赖、async with EventWriter 保证收尾 |
+| `src/kama_claude/core/context.py` | **ExecutionContext** — 消息历史、步数、状态 |
+| `src/kama_claude/core/llm/base.py` | **LLMProvider 接口** + LlmResponse 统一响应 |
+| `src/kama_claude/core/tools/base.py` | **BaseTool / ToolResult** — is_error + error_type |
+| `src/kama_claude/core/tools/registry.py` | **invoke_tool()** — 查找、校验、超时、事件、异常转换 |
+| `src/kama_claude/core/events/bus.py` | **EventBus** — 订阅/发布，业务与展示解耦 |
+| `src/kama_claude/core/events/writer.py` | **EventWriter** — 逐行 flush 写 events.jsonl |
 
-| 阶段 | 主题 | 分支 |
-|------|------|------|
-| **S0** | **← 你在这里** | [`stage/s0`](https://github.com/gandi0/windows-kamaclaude/tree/stage/s0) |
-| S1 | Agent 最小闭环 | [`stage/s1`](https://github.com/gandi0/windows-kamaclaude/tree/stage/s1) |
-| S2 | 事件流外化 | [`stage/s2`](https://github.com/gandi0/windows-kamaclaude/tree/stage/s2) |
-| S3 | 自主规划 + Trace | [`stage/s3`](https://github.com/gandi0/windows-kamaclaude/tree/stage/s3) |
-| S4 | 会话与记忆 | [`stage/s4`](https://github.com/gandi0/windows-kamaclaude/tree/stage/s4) |
-| S5 | 工具安全锁 | [`stage/s5`](https://github.com/gandi0/windows-kamaclaude/tree/stage/s5) |
-| S6 | 上下文治理 | [`stage/s6`](https://github.com/gandi0/windows-kamaclaude/tree/stage/s6) |
-| S7 | Skills · Subagents · MCP | [`stage/s7`](https://github.com/gandi0/windows-kamaclaude/tree/stage/s7) |
-| S8 ⭐ | SQLite 持久化 + 跨重启恢复 | [`s8`](https://github.com/gandi0/windows-kamaclaude/tree/s8) |
-| S9 ⭐ | 统一摘要系统 | [`s9`](https://github.com/gandi0/windows-kamaclaude/tree/s9) |
+---
+
+## 📚 深度阅读
+
+| 文档 | 内容 | 适合谁 |
+|------|------|--------|
+| [🔁 S1 Agent 运行深度指南](./docs/S1-Agent-Runtime.md) | AgentLoop.run、ExecutionContext、ToolResult、EventBus、Prompt Caching、14 页速记 | 想彻底理解 Agent 内部机制 |
+
+---
+
+## 🐛 常见坑速查
+
+| 症状 | 可能原因 | 查哪里 |
+|------|---------|--------|
+| `events.jsonl` 报 `Extra data` | 用 `json.tool` 直接解析 JSONL | 加 `--json-lines` 参数或逐行反序列化 |
+| `cache_creation_input_tokens = 0` 且 `cache_read_input_tokens = 0` | 没达到服务商最小缓存门槛（阿里云约 1024 token） | 增大可缓存前缀再试 |
+| 工具失败后 Agent 炸了 | 工具异常直接抛出，没转成 ToolResult | `invoke_tool` 的 try/except 转换逻辑 |
+| 两个文件同路径读取 | 绝对路径未校验 + `..` 检查不够 | ReadFileTool 的路径安全处理 |
+| step.finished 缺失 | 模型调用异常时 `break`，不发布 step 收尾 | AgentLoop.run 的 finally 块 |
+
+---
+
+## 🤝 分支说明
+
+| 分支 | 定位 |
+|------|------|
+| **`stage/s1`** | **当前分支 — 第一次运行闭环（单进程）** |
+| `stage/s2` | 双进程 daemon + IPC |
+| `stage/s3` | 自主规划 + Trace + 八工具体系 |
+| `stage/s4` ~ `stage/s7` | 上游后续阶段 |
+| `s8` | Windows 二次开发：SQLite 持久化 + 跨重启恢复 |
+| `s9` | Windows 二次开发：统一摘要 + Tool Result 截断 |

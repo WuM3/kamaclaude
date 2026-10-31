@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -15,6 +16,8 @@ from kama_claude.core.loop import AgentLoop
 from kama_claude.core.runs import RUNS_DIR, new_run_id
 from kama_claude.core.tools.builtin.read_file import ReadFileTool
 from kama_claude.core.tools.registry import ToolRegistry
+
+logger = logging.getLogger(__name__)
 
 
 def _now() -> str:
@@ -37,7 +40,7 @@ class AgentRunner:
         self._runs_dir = runs_dir or RUNS_DIR
 
     # 执行一次完整的 agent run：生成 run_id、接线事件总线、驱动 AgentLoop
-    async def run(self, goal: str) -> None:
+    async def run(self, goal: str) -> ExecutionContext:
         run_id = new_run_id()
         run_path = self._runs_dir / run_id
         run_path.mkdir(parents=True, exist_ok=True)
@@ -68,16 +71,20 @@ class AgentRunner:
                 cancelled = True
                 if not context.is_done():
                     context.mark_failed("cancelled")
-
-            await bus.publish(
-                RunFinishedEvent(
-                    run_id=run_id,
-                    status=context.status,
-                    reason=context.reason,
-                    steps=context.step,
-                    ts=_now(),
+            except Exception:
+                logger.exception("Agent loop failed")
+                context.mark_failed("runtime_error")
+            finally:
+                await bus.publish(
+                    RunFinishedEvent(
+                        run_id=run_id,
+                        status=context.status,
+                        reason=context.reason,
+                        steps=context.step,
+                        ts=_now(),
+                    )
                 )
-            )
 
         if cancelled:
             raise asyncio.CancelledError()
+        return context

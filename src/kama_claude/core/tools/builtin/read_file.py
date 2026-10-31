@@ -1,10 +1,21 @@
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 from kama_claude.core.tools.base import BaseTool, ToolResult
 
 _MAX_BYTES = 512 * 1024  # 512 KB
+
+
+def _read_prefix(relative_path: Path) -> bytes:
+    root = Path.cwd().resolve()
+    path = (root / relative_path).resolve()
+    if not path.is_relative_to(root):
+        raise PermissionError(f"path escapes current working directory: {relative_path}")
+    # 多读一个字节用于判断是否截断，避免先把整个大文件读入内存。
+    with path.open("rb") as file:
+        return file.read(_MAX_BYTES + 1)
 
 
 class ReadFileTool(BaseTool):
@@ -25,15 +36,18 @@ class ReadFileTool(BaseTool):
         "required": ["path"],
     }
 
-    # 读取文件内容；超 512KB 截断；禁止 .. 路径遍历
+    # 只接受当前目录内的相对路径；实际读盘交给线程，避免阻塞事件循环。
     async def invoke(self, params: dict[str, object]) -> ToolResult:
-        path_str = str(params["path"])
-
-        if ".." in Path(path_str).parts:
+        path_str = params["path"]
+        if not isinstance(path_str, str):
+            raise TypeError("path must be a string")
+        path = Path(path_str)
+        if path.is_absolute() or path.drive or path.root:
+            raise PermissionError(f"path must be relative: {path_str}")
+        if ".." in path.parts:
             raise PermissionError(f"path traversal not allowed: {path_str}")
 
-        path = Path(path_str)
-        raw = path.read_bytes()  # raises FileNotFoundError if absent
+        raw = await asyncio.to_thread(_read_prefix, path)
         truncated = len(raw) > _MAX_BYTES
         text = raw[:_MAX_BYTES].decode("utf-8", errors="replace")
         if truncated:
