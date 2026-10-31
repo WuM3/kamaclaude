@@ -14,6 +14,11 @@ class JsonRpcRequest(ProtocolModel):
     params: dict[str, Any] = Field(default_factory=dict)
 
 
+class EventPushEnvelope(ProtocolModel):
+    kind: Literal["event"] = "event"
+    event: dict[str, Any]
+
+
 class JsonRpcSuccess(ProtocolModel):
     jsonrpc: Literal["2.0"] = "2.0"
     id: str

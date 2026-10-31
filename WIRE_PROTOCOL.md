@@ -6,11 +6,13 @@
 
 - TCP loopback `127.0.0.1:7437` (override via `KAMA_HOST` / `KAMA_PORT`)
 - Each message is one `\n`-terminated JSON line (NDJSON)
-- Commands use JSON-RPC 2.0; S1 agent runs execute in the CLI process
-- S1 run events are persisted locally; IPC event forwarding starts in S2
+- Commands use JSON-RPC 2.0; agent runs execute in the daemon process
+- Events use a `kind=event` envelope and are persisted to events.jsonl
 - Models use strict validation and reject unknown fields
 
 ## Commands
+
+All commands are sent as JSON-RPC 2.0 requests. The top-level `method` field is used for routing.
 
 ### PingCommand
 
@@ -99,14 +101,255 @@
   "result": {
     "server_version": "0.0.1",
     "uptime_ms": 12,
-    "received_at": "2026-05-11T07:31:14.022Z"
+    "received_at": "2026-05-16T10:00:00.001Z"
+  }
+}
+```
+
+### AgentRunCommand
+
+| Field | Type | Required |
+|---|---|---|
+| `type` | `string` | no |
+| `goal` | `string` | yes |
+
+```json
+{
+  "additionalProperties": false,
+  "properties": {
+    "type": {
+      "const": "agent.run",
+      "default": "agent.run",
+      "title": "Type",
+      "type": "string"
+    },
+    "goal": {
+      "title": "Goal",
+      "type": "string"
+    }
+  },
+  "required": [
+    "goal"
+  ],
+  "title": "AgentRunCommand",
+  "type": "object"
+}
+```
+
+**Example:**
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "u-2",
+  "method": "agent.run",
+  "params": {
+    "goal": "\u603b\u7ed3 README.md \u7684\u4e3b\u8981\u7ae0\u8282"
+  }
+}
+```
+
+### AgentRunResult
+
+| Field | Type | Required |
+|---|---|---|
+| `run_id` | `string` | yes |
+
+```json
+{
+  "additionalProperties": false,
+  "properties": {
+    "run_id": {
+      "title": "Run Id",
+      "type": "string"
+    }
+  },
+  "required": [
+    "run_id"
+  ],
+  "title": "AgentRunResult",
+  "type": "object"
+}
+```
+
+**Example:**
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "u-2",
+  "result": {
+    "run_id": "20260516-100000-abc123"
+  }
+}
+```
+
+### EventSubscribeCommand
+
+| Field | Type | Required |
+|---|---|---|
+| `type` | `string` | no |
+| `topics` | `array` | yes |
+| `scope` | `string` | no |
+| `replay_from_run` | `string | null` | no |
+
+```json
+{
+  "additionalProperties": false,
+  "properties": {
+    "type": {
+      "const": "event.subscribe",
+      "default": "event.subscribe",
+      "title": "Type",
+      "type": "string"
+    },
+    "topics": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Topics",
+      "type": "array"
+    },
+    "scope": {
+      "default": "global",
+      "title": "Scope",
+      "type": "string"
+    },
+    "replay_from_run": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Replay From Run"
+    }
+  },
+  "required": [
+    "topics"
+  ],
+  "title": "EventSubscribeCommand",
+  "type": "object"
+}
+```
+
+**Example:**
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "u-3",
+  "method": "event.subscribe",
+  "params": {
+    "topics": [
+      "run.*",
+      "step.*",
+      "tool.*",
+      "llm.token"
+    ],
+    "scope": "global",
+    "replay_from_run": null
+  }
+}
+```
+
+### EventSubscribeResult
+
+| Field | Type | Required |
+|---|---|---|
+| `subscription_id` | `string` | yes |
+| `replayed_count` | `integer` | no |
+
+```json
+{
+  "additionalProperties": false,
+  "properties": {
+    "subscription_id": {
+      "title": "Subscription Id",
+      "type": "string"
+    },
+    "replayed_count": {
+      "default": 0,
+      "title": "Replayed Count",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "subscription_id"
+  ],
+  "title": "EventSubscribeResult",
+  "type": "object"
+}
+```
+
+**Example:**
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "u-3",
+  "result": {
+    "subscription_id": "sub-abc123",
+    "replayed_count": 0
+  }
+}
+```
+
+## Server Push
+
+Events pushed from daemon to subscribed clients over the same TCP connection.
+
+### EventPushEnvelope
+
+| Field | Type | Required |
+|---|---|---|
+| `kind` | `string` | no |
+| `event` | `object` | yes |
+
+```json
+{
+  "additionalProperties": false,
+  "properties": {
+    "kind": {
+      "const": "event",
+      "default": "event",
+      "title": "Kind",
+      "type": "string"
+    },
+    "event": {
+      "additionalProperties": true,
+      "title": "Event",
+      "type": "object"
+    }
+  },
+  "required": [
+    "event"
+  ],
+  "title": "EventPushEnvelope",
+  "type": "object"
+}
+```
+
+**Example:**
+
+```json
+{
+  "kind": "event",
+  "event": {
+    "type": "step.started",
+    "run_id": "20260516-100000-abc123",
+    "step": 1,
+    "ts": "2026-05-16T10:00:00.001Z"
   }
 }
 ```
 
 ## IPC Events
 
-Daemon event definitions reserved for IPC forwarding in S2+.
+CoreStartedEvent is a reserved model; Core currently logs startup without publishing it.
 
 ### CoreStartedEvent
 
@@ -146,7 +389,7 @@ Daemon event definitions reserved for IPC forwarding in S2+.
 
 ## Run Events
 
-Events written to `runs/<run_id>/events.jsonl` (and forwarded over IPC in S2+).
+Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscribed clients.
 
 ### RunStartedEvent
 
@@ -195,9 +438,9 @@ Events written to `runs/<run_id>/events.jsonl` (and forwarded over IPC in S2+).
 ```json
 {
   "type": "run.started",
-  "run_id": "20260511-161020-abc123",
+  "run_id": "20260516-100000-abc123",
   "goal": "\u603b\u7ed3 README.md",
-  "ts": "2026-05-11T16:10:20.001Z"
+  "ts": "2026-05-16T10:00:00.001Z"
 }
 ```
 
@@ -267,11 +510,11 @@ Events written to `runs/<run_id>/events.jsonl` (and forwarded over IPC in S2+).
 ```json
 {
   "type": "run.finished",
-  "run_id": "20260511-161020-abc123",
+  "run_id": "20260516-100000-abc123",
   "status": "success",
   "reason": null,
   "steps": 2,
-  "ts": "2026-05-11T16:10:20.001Z"
+  "ts": "2026-05-16T10:00:00.001Z"
 }
 ```
 
@@ -322,9 +565,9 @@ Events written to `runs/<run_id>/events.jsonl` (and forwarded over IPC in S2+).
 ```json
 {
   "type": "step.started",
-  "run_id": "20260511-161020-abc123",
+  "run_id": "20260516-100000-abc123",
   "step": 1,
-  "ts": "2026-05-11T16:10:20.001Z"
+  "ts": "2026-05-16T10:00:00.001Z"
 }
 ```
 
@@ -375,9 +618,9 @@ Events written to `runs/<run_id>/events.jsonl` (and forwarded over IPC in S2+).
 ```json
 {
   "type": "step.finished",
-  "run_id": "20260511-161020-abc123",
+  "run_id": "20260516-100000-abc123",
   "step": 1,
-  "ts": "2026-05-11T16:10:20.001Z"
+  "ts": "2026-05-16T10:00:00.001Z"
 }
 ```
 
@@ -441,13 +684,13 @@ Events written to `runs/<run_id>/events.jsonl` (and forwarded over IPC in S2+).
 ```json
 {
   "type": "tool.call_started",
-  "run_id": "20260511-161020-abc123",
+  "run_id": "20260516-100000-abc123",
   "tool_use_id": "toolu_01",
   "tool_name": "read_file",
   "params": {
     "path": "README.md"
   },
-  "ts": "2026-05-11T16:10:20.001Z"
+  "ts": "2026-05-16T10:00:00.001Z"
 }
 ```
 
@@ -510,11 +753,11 @@ Events written to `runs/<run_id>/events.jsonl` (and forwarded over IPC in S2+).
 ```json
 {
   "type": "tool.call_finished",
-  "run_id": "20260511-161020-abc123",
+  "run_id": "20260516-100000-abc123",
   "tool_use_id": "toolu_01",
   "tool_name": "read_file",
   "elapsed_ms": 3,
-  "ts": "2026-05-11T16:10:20.001Z"
+  "ts": "2026-05-16T10:00:00.001Z"
 }
 ```
 
@@ -589,13 +832,13 @@ Events written to `runs/<run_id>/events.jsonl` (and forwarded over IPC in S2+).
 ```json
 {
   "type": "tool.call_failed",
-  "run_id": "20260511-161020-abc123",
+  "run_id": "20260516-100000-abc123",
   "tool_use_id": "toolu_02",
   "tool_name": "read_file",
   "error_type": "runtime_error",
   "error_message": "file not found",
   "elapsed_ms": 1,
-  "ts": "2026-05-11T16:10:20.001Z"
+  "ts": "2026-05-16T10:00:00.001Z"
 }
 ```
 
@@ -652,10 +895,10 @@ Events written to `runs/<run_id>/events.jsonl` (and forwarded over IPC in S2+).
 ```json
 {
   "type": "llm.model_selected",
-  "run_id": "20260511-161020-abc123",
+  "run_id": "20260516-100000-abc123",
   "model": "claude-sonnet-4-6",
   "strategy": "static",
-  "ts": "2026-05-11T16:10:20.001Z"
+  "ts": "2026-05-16T10:00:00.001Z"
 }
 ```
 
@@ -706,9 +949,9 @@ Events written to `runs/<run_id>/events.jsonl` (and forwarded over IPC in S2+).
 ```json
 {
   "type": "llm.token",
-  "run_id": "20260511-161020-abc123",
+  "run_id": "20260516-100000-abc123",
   "token": "The ",
-  "ts": "2026-05-11T16:10:20.001Z"
+  "ts": "2026-05-16T10:00:00.001Z"
 }
 ```
 
@@ -777,12 +1020,12 @@ Events written to `runs/<run_id>/events.jsonl` (and forwarded over IPC in S2+).
 ```json
 {
   "type": "llm.usage",
-  "run_id": "20260511-161020-abc123",
+  "run_id": "20260516-100000-abc123",
   "input_tokens": 512,
   "output_tokens": 48,
   "cache_read_input_tokens": 490,
   "cache_creation_input_tokens": 0,
-  "ts": "2026-05-11T16:10:20.001Z"
+  "ts": "2026-05-16T10:00:00.001Z"
 }
 ```
 
@@ -845,11 +1088,11 @@ Events written to `runs/<run_id>/events.jsonl` (and forwarded over IPC in S2+).
 ```json
 {
   "type": "log.line",
-  "run_id": "20260511-161020-abc123",
+  "run_id": "20260516-100000-abc123",
   "level": "INFO",
   "source": "kama_claude.core.loop",
   "message": "step 1 started",
-  "ts": "2026-05-11T16:10:20.001Z"
+  "ts": "2026-05-16T10:00:00.001Z"
 }
 ```
 

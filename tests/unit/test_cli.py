@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import json
+from collections.abc import AsyncGenerator
 from pathlib import Path
 
 import pytest
@@ -8,6 +10,38 @@ from typer.testing import CliRunner
 
 import kama_claude
 from kama_claude.cli.main import app
+from kama_claude.core.app import CoreApp
+from kama_claude.core.config import KamaConfig
+from kama_claude.core.transport.socket_server import SocketServer
+
+
+@pytest.fixture
+# 在真实 TCP 服务上接入 Core，替换模型后验证 CLI 的双进程协议调用路径
+async def ipc_core(
+    tmp_path: Path, free_port: int, monkeypatch: pytest.MonkeyPatch,
+) -> AsyncGenerator[CoreApp, None]:
+    from kama_claude.cli import main as cli_module
+
+    monkeypatch.chdir(tmp_path)
+    config = KamaConfig(port=free_port)
+    config.logging.file = ""
+    monkeypatch.setattr(cli_module, "get_config", lambda: config)
+    monkeypatch.setattr(cli_module, "setup_logging", lambda config: None)
+    core = CoreApp()
+    core._config = config
+    server = SocketServer(config.host, config.port, core._broadcaster)
+    server.register("core.ping", core._ping_handler)
+    server.register("agent.run", core._agent_run_handler)
+    server.register("event.subscribe", core._subscribe_handler)
+    await server.start()
+    try:
+        yield core
+    finally:
+        if core._current_run_task is not None:
+            if not core._current_run_task.done():
+                core._current_run_task.cancel()
+            await asyncio.gather(core._current_run_task, return_exceptions=True)
+        await server.stop()
 
 
 # 查询版本不依赖 daemon，且 Typer 保留全局版本选项
@@ -35,15 +69,14 @@ def test_run_requires_goal() -> None:
     assert "--goal" in result.output
 
 
-# 功能：Typer 的 run 入口贯通模型决策、真实文件读取与事件落盘
-# 设计：仅替换外部模型，保留 Runner、工具、上下文和打印逻辑以验证合并后的接线
-def test_run_reads_file_and_persists_events(
+# 功能：Typer 通过 TCP 提交目标并接收事件，真实读取文件且保留事件记录
+# 设计：仅替换外部模型，保留 Client、Core、Runner 和工具，验证 S2 的完整接线
+async def test_run_reads_file_and_persists_events(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    ipc_core: CoreApp,
 ) -> None:
-    from kama_claude.cli import main as cli_module
     from kama_claude.core import runner as runner_module
-    from kama_claude.core.config import KamaConfig
     from kama_claude.core.events.bus import EventBus
     from kama_claude.core.llm.types import LlmResponse, ToolCallBlock
 
@@ -83,16 +116,12 @@ def test_run_reads_file_and_persists_events(
             ]
             return LlmResponse(stop_reason="end_turn", text="The magic number is 7391.")
 
-    monkeypatch.chdir(tmp_path)
     (tmp_path / "sample.txt").write_text("The magic number is 7391.", encoding="utf-8")
-    config = KamaConfig()
-    config.logging.file = ""
-    monkeypatch.setattr(cli_module, "get_config", lambda: config)
-    monkeypatch.setattr(cli_module, "setup_logging", lambda config: None)
     provider = ReadThenAnswerProvider()
     monkeypatch.setattr(runner_module, "AnthropicProvider", lambda model: provider)
 
-    result = CliRunner().invoke(
+    result = await asyncio.to_thread(
+        CliRunner().invoke,
         app,
         [
             "run",
@@ -115,12 +144,12 @@ def test_run_reads_file_and_persists_events(
     assert events[-1]["steps"] == 2
 
 
-def test_failed_run_returns_nonzero_and_prints_reason(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+# 功能：后台任务失败后，CLI 显示失败原因并返回非零退出码
+# 设计：由真实 TCP 推送失败事件，确认 S1 的错误语义在 S2 中继续保留
+async def test_failed_run_returns_nonzero_and_prints_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ipc_core: CoreApp,
 ) -> None:
-    from kama_claude.cli import main as cli_module
     from kama_claude.core import runner as runner_module
-    from kama_claude.core.config import KamaConfig
     from kama_claude.core.events.bus import EventBus
     from kama_claude.core.llm.types import LlmResponse
 
@@ -134,12 +163,9 @@ def test_failed_run_returns_nonzero_and_prints_reason(
         ) -> LlmResponse:
             raise RuntimeError("model unavailable")
 
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(cli_module, "get_config", KamaConfig)
-    monkeypatch.setattr(cli_module, "setup_logging", lambda config: None)
     monkeypatch.setattr(runner_module, "AnthropicProvider", lambda model: BrokenProvider())
 
-    result = CliRunner().invoke(app, ["run", "--goal", "test goal"])
+    result = await asyncio.to_thread(CliRunner().invoke, app, ["run", "--goal", "test goal"])
 
     assert result.exit_code == 1
     assert "llm_error" in result.stdout

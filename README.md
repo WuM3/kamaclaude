@@ -1,21 +1,51 @@
-# 🤖 KamaClaude · Stage S1
+# 🤖 KamaClaude · Stage S2
 
-> 让 Agent 第一次真正运行起来 —— 模型调用、工具执行、消息回填、事件落盘和异常收尾组成完整闭环
+> 保留 S0/S1 的协议校验和异常收尾，将 Agent 执行移入 Core，由 CLI/TUI 订阅事件。
 
 <div align="center">
 
-[![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Asyncio](https://img.shields.io/badge/Async-asyncio-2E8B57)](https://docs.python.org/3/library/asyncio.html)
-[![Stage](https://img.shields.io/badge/Stage-s1-1F4B7A)](./docs/S1-Agent-Runtime.md)
+[![Stage](https://img.shields.io/badge/Stage-s2-1F4B7A)](#当前-s2-运行方式)
 [![MaxSteps](https://img.shields.io/badge/max_steps-20-EA4AAA)](./docs/S1-Agent-Runtime.md#为什么默认最大步数是-20)
 
-**单进程闭环 · asyncio 驱动 · 八事件链路 · Prompt Caching 接入**
+**Core 后台执行 · TCP 任务提交 · 多客户端事件订阅 · 历史事件回放**
 
 </div>
 
 ---
 
-## 📌 本分支：`stage/s1`
+## 当前 S2 运行方式
+
+当前 `study` 保留了自定义 S0/S1 改进，并合入原始 S2。`kama run` 现在通过 TCP
+向 Core 提交目标，接收本次任务的进度与结束事件；模型调用和文件读取发生在 Core
+进程中。请在项目根目录启动，保留已有 `.env`，使用 `uv sync` 同步 `.venv`。
+
+终端一：
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+kama-core
+```
+
+终端二也需要单独激活：
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+kama ping
+kama run --goal "请调用 read_file 读取 README.md，再用中文总结项目用途。"
+```
+
+终端一用 `Ctrl+C` 退出。也可使用 `kama core start`、`kama core status`、
+`kama core stop` 管理后台进程；`kama-tui` 显示实时事件，
+`kama-tui --replay <run_id>` 回放指定任务的历史事件后继续订阅。
+事件仍写入 `runs/<run_id>/events.jsonl`。缺少密钥等配置错误会结束本次任务，
+daemon 保持运行；CLI 对失败任务返回非零退出码并显示原因。
+
+## 📌 S1 阶段参考说明
+
+下文保留此前的 S1 学习资料和架构图，描述的是单进程阶段；当前 S2 的运行入口和
+进程分工以上方说明及源码为准。文中其他阶段的描述属于参考资料。
 
 基于 S0 项目骨架，**S1 完成 Agent 的第一次端到端可运行闭环**——用户给一个目标，Agent 调模型、执行工具、把结果交还模型、最终输出答案，并保存完整运行记录到 `events.jsonl`。这是 Agent 框架从"能启动"到"能干活"的关键跃迁。
 

@@ -9,6 +9,8 @@ import sys
 import pytest
 
 
+# 功能：验证真实 daemon 响应 core.ping 命令并返回包含版本、uptime、时间戳的 PongResult
+# 设计：通过原始 TCP 连接发送 JSON-RPC 帧（不经过任何 SDK 客户端层），直接验证 wire 协议的端到端正确性
 async def test_ping_returns_pong(
     running_daemon: subprocess.Popen[bytes],
     free_port: int,
@@ -36,6 +38,8 @@ async def test_ping_returns_pong(
     assert "received_at" in resp["result"]
 
 
+# 功能：验证调用未注册方法时 daemon 返回 METHOD_NOT_FOUND 错误码（-32601）
+# 设计：检查精确的 JSON-RPC 错误码，确认 SocketServer 的路由失败路径符合 JSON-RPC 2.0 规范
 async def test_unknown_method_returns_error(
     running_daemon: subprocess.Popen[bytes],
     free_port: int,

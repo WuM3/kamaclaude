@@ -25,7 +25,7 @@ async def test_run_registers_ping_and_stops_on_cancellation(
     server = MagicMock(spec=SocketServer)
     server.start = AsyncMock(side_effect=start_server)
     server.stop = AsyncMock()
-    monkeypatch.setattr(app_module, "SocketServer", lambda host, port: server)
+    monkeypatch.setattr(app_module, "SocketServer", lambda host, port, broadcaster=None: server)
     monkeypatch.setattr(app_module, "get_config", KamaConfig)
     monkeypatch.setattr(app_module, "setup_logging", lambda config: None)
     monkeypatch.setattr(
@@ -43,5 +43,8 @@ async def test_run_registers_ping_and_stops_on_cancellation(
         with pytest.raises(asyncio.CancelledError):
             await task
 
-    server.register.assert_called_once_with("core.ping", app._ping_handler)
+    assert server.register.call_count == 3
+    server.register.assert_any_call("core.ping", app._ping_handler)
+    server.register.assert_any_call("agent.run", app._agent_run_handler)
+    server.register.assert_any_call("event.subscribe", app._subscribe_handler)
     server.stop.assert_awaited_once()

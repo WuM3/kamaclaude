@@ -25,6 +25,9 @@ async def running_daemon(free_port: int) -> AsyncGenerator[subprocess.Popen[byte
     env["KAMA_PORT"] = str(free_port)
     env["KAMA_LOG_FILE"] = ""
     env["KAMA_LOG_LEVEL"] = "WARNING"
+    # 常规 IPC 测试不使用用户密钥；真实 API 测试单独使用 integration 标记。
+    env["ANTHROPIC_API_KEY"] = ""
+    env["ANTHROPIC_AUTH_TOKEN"] = ""
 
     proc = subprocess.Popen([sys.executable, "-m", "kama_claude.core"], env=env)
 
