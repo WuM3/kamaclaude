@@ -7,7 +7,7 @@ import time
 from typing import Any
 
 from kama_claude.core.config import KamaConfig
-from kama_claude.core.transport.socket_client import IpcError, SocketClient
+from kama_claude.core.ipc.client import IpcError, SocketClient
 
 
 class StdoutPrinter:

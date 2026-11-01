@@ -7,8 +7,10 @@
 - TCP loopback `127.0.0.1:7437` (override via `KAMA_HOST` / `KAMA_PORT`)
 - Each message is one `\n`-terminated JSON line (NDJSON)
 - Commands use JSON-RPC 2.0; agent runs execute in the daemon process
-- Events use a `kind=event` envelope and are persisted to events.jsonl
+- Events use JSON-RPC `event.push` notifications and are persisted to events.jsonl
 - Models use strict validation and reject unknown fields
+
+- Each run event has an increasing `seq`; `after_seq` resumes replay without duplicates
 
 ## Commands
 
@@ -192,6 +194,7 @@ All commands are sent as JSON-RPC 2.0 requests. The top-level `method` field is 
 | `topics` | `array` | yes |
 | `scope` | `string` | no |
 | `replay_from_run` | `string | null` | no |
+| `after_seq` | `integer` | no |
 
 ```json
 {
@@ -218,6 +221,7 @@ All commands are sent as JSON-RPC 2.0 requests. The top-level `method` field is 
     "replay_from_run": {
       "anyOf": [
         {
+          "pattern": "^[a-zA-Z0-9_-]+$",
           "type": "string"
         },
         {
@@ -226,6 +230,12 @@ All commands are sent as JSON-RPC 2.0 requests. The top-level `method` field is 
       ],
       "default": null,
       "title": "Replay From Run"
+    },
+    "after_seq": {
+      "default": 0,
+      "minimum": 0,
+      "title": "After Seq",
+      "type": "integer"
     }
   },
   "required": [
@@ -306,27 +316,49 @@ Events pushed from daemon to subscribed clients over the same TCP connection.
 
 | Field | Type | Required |
 |---|---|---|
-| `kind` | `string` | no |
-| `event` | `object` | yes |
+| `jsonrpc` | `string` | no |
+| `method` | `string` | no |
+| `params` | `object` | yes |
 
 ```json
 {
-  "additionalProperties": false,
-  "properties": {
-    "kind": {
-      "const": "event",
-      "default": "event",
-      "title": "Kind",
-      "type": "string"
-    },
-    "event": {
-      "additionalProperties": true,
-      "title": "Event",
+  "$defs": {
+    "EventPushParams": {
+      "additionalProperties": false,
+      "properties": {
+        "event": {
+          "additionalProperties": true,
+          "title": "Event",
+          "type": "object"
+        }
+      },
+      "required": [
+        "event"
+      ],
+      "title": "EventPushParams",
       "type": "object"
     }
   },
+  "additionalProperties": false,
+  "properties": {
+    "jsonrpc": {
+      "const": "2.0",
+      "default": "2.0",
+      "title": "Jsonrpc",
+      "type": "string"
+    },
+    "method": {
+      "const": "event.push",
+      "default": "event.push",
+      "title": "Method",
+      "type": "string"
+    },
+    "params": {
+      "$ref": "#/$defs/EventPushParams"
+    }
+  },
   "required": [
-    "event"
+    "params"
   ],
   "title": "EventPushEnvelope",
   "type": "object"
@@ -337,12 +369,16 @@ Events pushed from daemon to subscribed clients over the same TCP connection.
 
 ```json
 {
-  "kind": "event",
-  "event": {
-    "type": "step.started",
-    "run_id": "20260516-100000-abc123",
-    "step": 1,
-    "ts": "2026-05-16T10:00:00.001Z"
+  "jsonrpc": "2.0",
+  "method": "event.push",
+  "params": {
+    "event": {
+      "type": "step.started",
+      "run_id": "20260516-100000-abc123",
+      "step": 1,
+      "seq": 2,
+      "ts": "2026-05-16T10:00:00.001Z"
+    }
   }
 }
 ```
@@ -355,6 +391,7 @@ CoreStartedEvent is a reserved model; Core currently logs startup without publis
 
 | Field | Type | Required |
 |---|---|---|
+| `seq` | `integer` | no |
 | `type` | `string` | no |
 | `listen_addr` | `string` | yes |
 | `version` | `string` | yes |
@@ -363,6 +400,11 @@ CoreStartedEvent is a reserved model; Core currently logs startup without publis
 {
   "additionalProperties": false,
   "properties": {
+    "seq": {
+      "default": 0,
+      "title": "Seq",
+      "type": "integer"
+    },
     "type": {
       "const": "core.started",
       "default": "core.started",
@@ -395,6 +437,7 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 
 | Field | Type | Required |
 |---|---|---|
+| `seq` | `integer` | no |
 | `type` | `string` | no |
 | `run_id` | `string` | yes |
 | `goal` | `string` | yes |
@@ -404,6 +447,11 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 {
   "additionalProperties": false,
   "properties": {
+    "seq": {
+      "default": 0,
+      "title": "Seq",
+      "type": "integer"
+    },
     "type": {
       "const": "run.started",
       "default": "run.started",
@@ -448,6 +496,7 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 
 | Field | Type | Required |
 |---|---|---|
+| `seq` | `integer` | no |
 | `type` | `string` | no |
 | `run_id` | `string` | yes |
 | `status` | `string` | yes |
@@ -459,6 +508,11 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 {
   "additionalProperties": false,
   "properties": {
+    "seq": {
+      "default": 0,
+      "title": "Seq",
+      "type": "integer"
+    },
     "type": {
       "const": "run.finished",
       "default": "run.finished",
@@ -522,6 +576,7 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 
 | Field | Type | Required |
 |---|---|---|
+| `seq` | `integer` | no |
 | `type` | `string` | no |
 | `run_id` | `string` | yes |
 | `step` | `integer` | yes |
@@ -531,6 +586,11 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 {
   "additionalProperties": false,
   "properties": {
+    "seq": {
+      "default": 0,
+      "title": "Seq",
+      "type": "integer"
+    },
     "type": {
       "const": "step.started",
       "default": "step.started",
@@ -575,6 +635,7 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 
 | Field | Type | Required |
 |---|---|---|
+| `seq` | `integer` | no |
 | `type` | `string` | no |
 | `run_id` | `string` | yes |
 | `step` | `integer` | yes |
@@ -584,6 +645,11 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 {
   "additionalProperties": false,
   "properties": {
+    "seq": {
+      "default": 0,
+      "title": "Seq",
+      "type": "integer"
+    },
     "type": {
       "const": "step.finished",
       "default": "step.finished",
@@ -628,6 +694,7 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 
 | Field | Type | Required |
 |---|---|---|
+| `seq` | `integer` | no |
 | `type` | `string` | no |
 | `run_id` | `string` | yes |
 | `tool_use_id` | `string` | yes |
@@ -639,6 +706,11 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 {
   "additionalProperties": false,
   "properties": {
+    "seq": {
+      "default": 0,
+      "title": "Seq",
+      "type": "integer"
+    },
     "type": {
       "const": "tool.call_started",
       "default": "tool.call_started",
@@ -698,6 +770,7 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 
 | Field | Type | Required |
 |---|---|---|
+| `seq` | `integer` | no |
 | `type` | `string` | no |
 | `run_id` | `string` | yes |
 | `tool_use_id` | `string` | yes |
@@ -709,6 +782,11 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 {
   "additionalProperties": false,
   "properties": {
+    "seq": {
+      "default": 0,
+      "title": "Seq",
+      "type": "integer"
+    },
     "type": {
       "const": "tool.call_finished",
       "default": "tool.call_finished",
@@ -765,6 +843,7 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 
 | Field | Type | Required |
 |---|---|---|
+| `seq` | `integer` | no |
 | `type` | `string` | no |
 | `run_id` | `string` | yes |
 | `tool_use_id` | `string` | yes |
@@ -778,6 +857,11 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 {
   "additionalProperties": false,
   "properties": {
+    "seq": {
+      "default": 0,
+      "title": "Seq",
+      "type": "integer"
+    },
     "type": {
       "const": "tool.call_failed",
       "default": "tool.call_failed",
@@ -846,6 +930,7 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 
 | Field | Type | Required |
 |---|---|---|
+| `seq` | `integer` | no |
 | `type` | `string` | no |
 | `run_id` | `string` | yes |
 | `model` | `string` | yes |
@@ -856,6 +941,11 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 {
   "additionalProperties": false,
   "properties": {
+    "seq": {
+      "default": 0,
+      "title": "Seq",
+      "type": "integer"
+    },
     "type": {
       "const": "llm.model_selected",
       "default": "llm.model_selected",
@@ -906,6 +996,7 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 
 | Field | Type | Required |
 |---|---|---|
+| `seq` | `integer` | no |
 | `type` | `string` | no |
 | `run_id` | `string` | yes |
 | `token` | `string` | yes |
@@ -915,6 +1006,11 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 {
   "additionalProperties": false,
   "properties": {
+    "seq": {
+      "default": 0,
+      "title": "Seq",
+      "type": "integer"
+    },
     "type": {
       "const": "llm.token",
       "default": "llm.token",
@@ -959,6 +1055,7 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 
 | Field | Type | Required |
 |---|---|---|
+| `seq` | `integer` | no |
 | `type` | `string` | no |
 | `run_id` | `string` | yes |
 | `input_tokens` | `integer` | yes |
@@ -971,6 +1068,11 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 {
   "additionalProperties": false,
   "properties": {
+    "seq": {
+      "default": 0,
+      "title": "Seq",
+      "type": "integer"
+    },
     "type": {
       "const": "llm.usage",
       "default": "llm.usage",
@@ -1033,6 +1135,7 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 
 | Field | Type | Required |
 |---|---|---|
+| `seq` | `integer` | no |
 | `type` | `string` | no |
 | `run_id` | `string` | yes |
 | `level` | `string` | yes |
@@ -1044,6 +1147,11 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 {
   "additionalProperties": false,
   "properties": {
+    "seq": {
+      "default": 0,
+      "title": "Seq",
+      "type": "integer"
+    },
     "type": {
       "const": "log.line",
       "default": "log.line",
@@ -1105,3 +1213,4 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 | -32601 | Method Not Found | Unknown method |
 | -32602 | Invalid Params | Parameter validation failed |
 | -32603 | Internal Error | Handler raised an unhandled exception |
+| -32000 | Run Already Active | Another run is already in progress |

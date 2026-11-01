@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from pydantic import Discriminator
+from pydantic import Discriminator, Field
 
 from kama_claude.core.bus.base import ProtocolModel
 
@@ -31,7 +31,8 @@ class EventSubscribeCommand(ProtocolModel):
     type: Literal["event.subscribe"] = "event.subscribe"
     topics: list[str]          # fnmatch 模式，如 ["step.*", "tool.*"]
     scope: str = "global"      # "global" | "run:<run_id>"
-    replay_from_run: str | None = None  # 设置则先从 events.jsonl 回放历史再接实时流
+    replay_from_run: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_-]+$")
+    after_seq: int = Field(default=0, ge=0)  # 从该序号之后续传
 
 
 class EventSubscribeResult(ProtocolModel):

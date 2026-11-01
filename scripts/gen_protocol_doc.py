@@ -106,13 +106,15 @@ def generate() -> str:
         "result": {"subscription_id": "sub-abc123", "replayed_count": 0},
     }
     event_push_example = {
-        "kind": "event",
-        "event": {
+        "jsonrpc": "2.0",
+        "method": "event.push",
+        "params": {"event": {
             "type": "step.started",
             "run_id": run_id,
             "step": 1,
+            "seq": 2,
             "ts": ts,
-        },
+        }},
     }
 
     sections = [
@@ -122,8 +124,9 @@ def generate() -> str:
         "- TCP loopback `127.0.0.1:7437` (override via `KAMA_HOST` / `KAMA_PORT`)\n",
         "- Each message is one `\\n`-terminated JSON line (NDJSON)\n",
         "- Commands use JSON-RPC 2.0; agent runs execute in the daemon process\n",
-        "- Events use a `kind=event` envelope and are persisted to events.jsonl\n",
+        "- Events use JSON-RPC `event.push` notifications and are persisted to events.jsonl\n",
         "- Models use strict validation and reject unknown fields\n\n",
+        "- Each run event has an increasing `seq`; `after_seq` resumes replay without duplicates\n\n",
         "## Commands\n\n",
         "All commands are sent as JSON-RPC 2.0 requests. The top-level `method` field is used for routing.\n\n",
         _model_section("PingCommand", PingCommand, ping_req_example),
@@ -193,6 +196,7 @@ def generate() -> str:
         "| -32601 | Method Not Found | Unknown method |\n",
         "| -32602 | Invalid Params | Parameter validation failed |\n",
         "| -32603 | Internal Error | Handler raised an unhandled exception |\n",
+        "| -32000 | Run Already Active | Another run is already in progress |\n",
     ]
     return "".join(sections)
 

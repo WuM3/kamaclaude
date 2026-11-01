@@ -1,7 +1,3 @@
-from __future__ import annotations
+from kama_claude.core.ipc.protocol import ProtocolModel
 
-from pydantic import BaseModel, ConfigDict
-
-
-class ProtocolModel(BaseModel):
-    model_config = ConfigDict(strict=True, extra="forbid")
+__all__ = ["ProtocolModel"]

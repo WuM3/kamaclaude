@@ -1,49 +1,33 @@
-from __future__ import annotations
+# 兼容旧导入路径，实际实现位于文档约定的 S2 模块。
+import sys
 
-from typing import Any, Literal
+import kama_claude.core.ipc.protocol as _implementation
+from kama_claude.core.ipc.protocol import (
+    INTERNAL_ERROR,
+    INVALID_PARAMS,
+    INVALID_REQUEST,
+    METHOD_NOT_FOUND,
+    PARSE_ERROR,
+    EventPushEnvelope,
+    JsonRpcError,
+    JsonRpcErrorObject,
+    JsonRpcRequest,
+    JsonRpcSuccess,
+    make_error,
+)
 
-from pydantic import Field
+__all__ = [
+    "JsonRpcRequest",
+    "JsonRpcSuccess",
+    "JsonRpcErrorObject",
+    "JsonRpcError",
+    "EventPushEnvelope",
+    "PARSE_ERROR",
+    "INVALID_REQUEST",
+    "METHOD_NOT_FOUND",
+    "INVALID_PARAMS",
+    "INTERNAL_ERROR",
+    "make_error",
+]
 
-from kama_claude.core.bus.base import ProtocolModel
-
-
-class JsonRpcRequest(ProtocolModel):
-    jsonrpc: Literal["2.0"] = "2.0"
-    id: str
-    method: str
-    params: dict[str, Any] = Field(default_factory=dict)
-
-
-class EventPushEnvelope(ProtocolModel):
-    kind: Literal["event"] = "event"
-    event: dict[str, Any]
-
-
-class JsonRpcSuccess(ProtocolModel):
-    jsonrpc: Literal["2.0"] = "2.0"
-    id: str
-    result: Any
-
-
-class JsonRpcErrorObject(ProtocolModel):
-    code: int
-    message: str
-    data: Any = None
-
-
-class JsonRpcError(ProtocolModel):
-    jsonrpc: Literal["2.0"] = "2.0"
-    id: str | None = None
-    error: JsonRpcErrorObject
-
-
-PARSE_ERROR = -32700      # 解析错误
-INVALID_REQUEST = -32600  # 请求格式错误
-METHOD_NOT_FOUND = -32601 # 方法不存在
-INVALID_PARAMS = -32602   # 参数错误
-INTERNAL_ERROR = -32603   # 服务器内部错误
-
-
-# 构造一个 JSON-RPC 错误响应对象
-def make_error(id: str | None, code: int, message: str, data: Any = None) -> JsonRpcError:
-    return JsonRpcError(id=id, error=JsonRpcErrorObject(code=code, message=message, data=data))
+sys.modules[__name__] = _implementation
