@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -14,14 +15,33 @@ from kama_claude.core.llm.base import LLMProvider
 from kama_claude.core.llm.provider import AnthropicProvider
 from kama_claude.core.loop import AgentLoop
 from kama_claude.core.runs import RUNS_DIR, new_run_id
-from kama_claude.core.tools.builtin.read_file import ReadFileTool
+from kama_claude.core.task.manager import TaskManager
+from kama_claude.core.tools.builtin import (
+    BashTool,
+    ListDirTool,
+    ReadFileTool,
+    TaskCreateTool,
+    TaskGetTool,
+    TaskListTool,
+    TaskUpdateTool,
+    WriteFileTool,
+)
 from kama_claude.core.tools.registry import ToolRegistry
+from kama_claude.core.trace.provider import TracingProvider
+from kama_claude.core.trace.writer import TraceWriter
 
 logger = logging.getLogger(__name__)
 
 
 def _now() -> str:
     return datetime.now(UTC).isoformat()
+
+
+@dataclass
+class RunOutcome:
+    status: str
+    result: str
+    reason: str | None
 
 
 class AgentRunner:
@@ -34,12 +54,32 @@ class AgentRunner:
         provider: LLMProvider | None = None,
         extra_handlers: list[EventHandler] | None = None,
         runs_dir: Path | None = None,
+        trace: TraceWriter | None = None,
     ) -> None:
         self._config = config
         self._bus = bus
         self._provider = provider
         self._extra_handlers: list[EventHandler] = extra_handlers or []
         self._runs_dir = runs_dir or RUNS_DIR
+        self._trace = trace
+
+    # 注册八种内置工具；同一次运行的任务工具共享 TaskManager
+    def _build_registry(self, task_manager: TaskManager) -> ToolRegistry:
+        registry = ToolRegistry()
+        registry.register(ReadFileTool())
+        registry.register(BashTool())
+        registry.register(WriteFileTool())
+        registry.register(ListDirTool())
+        registry.register(TaskCreateTool(task_manager))
+        registry.register(TaskUpdateTool(task_manager))
+        registry.register(TaskListTool(task_manager))
+        registry.register(TaskGetTool(task_manager))
+        return registry
+
+    # 返回 S3 的最终文字摘要，同时保留 run 返回完整上下文的既有接口
+    async def run_and_capture(self, goal: str, *, run_id: str | None = None) -> RunOutcome:
+        context = await self.run(goal, run_id=run_id)
+        return RunOutcome(status=context.status, result=context.result, reason=context.reason)
 
     # 执行一次 Agent 任务，复用可选的事件总线和运行编号，并保证结束事件落盘
     async def run(self, goal: str, *, run_id: str | None = None) -> ExecutionContext:
@@ -57,15 +97,22 @@ class AgentRunner:
             max_steps=self._config.agent.max_steps,
         )
 
-        async with EventWriter(run_path / "events.jsonl") as writer:
+        async with EventWriter(run_path / "events.jsonl", run_id=run_id) as writer:
             writer.subscribe(bus)
             await bus.publish(RunStartedEvent(run_id=run_id, goal=goal, ts=_now()))
 
             cancelled = False
             try:
-                provider = self._provider or AnthropicProvider(self._config.llm.default_model)
-                registry = ToolRegistry()
-                registry.register(ReadFileTool())
+                provider: LLMProvider = self._provider or AnthropicProvider(
+                    self._config.llm.default_model
+                )
+                if self._trace is not None:
+                    provider = TracingProvider(
+                        provider,
+                        self._trace,
+                        include_payload=self._config.trace.include_llm_payload,
+                    )
+                registry = self._build_registry(TaskManager(run_path / ".tasks"))
                 loop = AgentLoop(provider, registry, bus)
 
                 await loop.run(context)

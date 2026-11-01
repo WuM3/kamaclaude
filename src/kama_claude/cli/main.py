@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from enum import StrEnum
 from typing import Annotated
 
 import typer
@@ -12,6 +13,12 @@ from kama_claude.core.logging_setup import setup_logging
 app = typer.Typer(help="KamaClaude CLI", add_completion=False)
 core_app = typer.Typer(help="Manage the core daemon", no_args_is_help=True)
 app.add_typer(core_app, name="core")
+
+
+class TraceLayer(StrEnum):
+    ipc = "ipc"
+    event = "event"
+    llm = "llm"
 
 
 @app.callback(invoke_without_command=True)
@@ -73,6 +80,31 @@ def core_status() -> None:
     from kama_claude.cli.commands.core import cmd_core_status
 
     cmd_core_status(get_config())
+
+
+@app.command("trace", help="View system trace log")
+# 加载配置并按运行编号、层级和方向查看或跟随 Trace 时间线
+def trace(
+    run_id: Annotated[str | None, typer.Argument(help="Filter by run ID")] = None,
+    layer: Annotated[TraceLayer | None, typer.Option("--layer")] = None,
+    direction: Annotated[str | None, typer.Option("--direction")] = None,
+    raw: Annotated[bool, typer.Option("--raw", help="Output raw NDJSON")] = False,
+    follow: Annotated[bool, typer.Option("--follow", "-f", help="Follow new records")] = False,
+) -> None:
+    from kama_claude.cli.commands.trace import cmd_trace
+
+    config = get_config()
+    try:
+        cmd_trace(
+            run_id,
+            config,
+            layer=layer.value if layer is not None else None,
+            direction=direction,
+            raw=raw,
+            follow=follow,
+        )
+    except KeyboardInterrupt:
+        raise typer.Exit(code=130) from None
 
 
 # CLI 主入口：由 Typer 解析参数并分发子命令

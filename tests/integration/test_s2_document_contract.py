@@ -22,7 +22,6 @@ from kama_claude.core.events.bus import EventBus
 from kama_claude.core.events.writer import EventWriter
 from kama_claude.core.ipc.broadcaster import IpcEventBroadcaster
 from kama_claude.core.ipc.client import SocketClient
-from kama_claude.core.ipc.protocol import RUN_ALREADY_ACTIVE, IpcError
 from kama_claude.core.ipc.replay import EventReplay
 from kama_claude.core.ipc.server import SocketServer
 from kama_claude.core.llm.types import LlmResponse
@@ -140,6 +139,8 @@ class EndProvider:
         tool_schemas: list[dict[str, object]],
         bus: EventBus,
         run_id: str,
+        *,
+        step: int = 0,
     ) -> LlmResponse:
         await bus.publish(LlmTokenEvent(run_id=run_id, token="done [literal]", ts="now"))
         return LlmResponse(stop_reason="end_turn", text="done [literal]")
@@ -236,9 +237,9 @@ async def test_tui_reconnect_resumes_after_last_sequence() -> None:
         original = app._handle_event
 
         # 同时记录事件交付次数和执行真实的界面更新
-        def record(event: dict[str, Any], log: Any) -> None:
+        def record(event: dict[str, Any]) -> None:
             delivered.append(event["seq"])
-            original(event, log)
+            original(event)
 
         app._handle_event = record
         async with app.run_test() as pilot:
@@ -252,19 +253,54 @@ async def test_tui_reconnect_resumes_after_last_sequence() -> None:
         assert delivered == [1, 2, 3]
 
 
-# 功能：后台任务已有执行时返回稳定的任务冲突错误码
-# 设计：保留一个未结束 Task，再通过真实客户端发送新目标，确认错误穿过完整 RPC 链路
-async def test_active_run_has_stable_error(runtime: tuple[CoreApp, int]) -> None:
+# 功能：S3 同时托管多个运行，各自拥有独立事件文件和序号
+# 设计：通过真实 TCP 提交两个目标，让模型同时等待后放行，检查生命周期及落盘隔离
+async def test_concurrent_runs_have_isolated_events(
+    runtime: tuple[CoreApp, int], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kama_claude.core import runner
+
     core, port = runtime
-    core._current_run_task = asyncio.create_task(asyncio.Event().wait())
+    entered: asyncio.Queue[str] = asyncio.Queue()
+    release = asyncio.Event()
+
+    class WaitingProvider(EndProvider):
+        # 等待两个运行均已进入模型调用，保证测试覆盖真正重叠的执行
+        async def chat(
+            self, messages: list[dict[str, object]], tool_schemas: list[dict[str, object]],
+            bus: EventBus, run_id: str, *, step: int = 0,
+        ) -> LlmResponse:
+            entered.put_nowait(run_id)
+            await release.wait()
+            return await super().chat(messages, tool_schemas, bus, run_id, step=step)
+
+    monkeypatch.setattr(runner, "AnthropicProvider", lambda model: WaitingProvider())
     client = SocketClient("127.0.0.1", port)
     await client.connect()
     loop = asyncio.create_task(client.run_event_loop())
     try:
-        with pytest.raises(IpcError) as error:
-            await client.send_command("agent.run", {"goal": "another task"})
-        assert error.value.code == RUN_ALREADY_ACTIVE
+        first = await client.send_command("agent.run", {"goal": "first task"})
+        second = await client.send_command("agent.run", {"goal": "second task"})
+        run_ids = {first["run_id"], second["run_id"]}
+        assert len(run_ids) == 2
+        assert {await asyncio.wait_for(entered.get(), 2) for _ in range(2)} == run_ids
+        tasks = list(core._running_runs)
+        assert len(tasks) == 2
+        release.set()
+        contexts = await asyncio.wait_for(asyncio.gather(*tasks), 2)
+        assert all(context.status == "success" for context in contexts)
+        for run_id in run_ids:
+            events = [
+                json.loads(line)
+                for line in (Path("runs") / run_id / "events.jsonl")
+                .read_text(encoding="utf-8").splitlines()
+            ]
+            assert {event["run_id"] for event in events} == {run_id}
+            assert [event["seq"] for event in events] == list(range(1, len(events) + 1))
+            assert events[-1]["type"] == "run.finished"
     finally:
+        release.set()
+        await asyncio.gather(*core._running_runs, return_exceptions=True)
         await client.close()
         await asyncio.gather(loop, return_exceptions=True)
 
@@ -288,6 +324,8 @@ async def test_run_outlives_submitting_client(
             tool_schemas: list[dict[str, object]],
             bus: EventBus,
             run_id: str,
+            *,
+            step: int = 0,
         ) -> LlmResponse:
             entered.set()
             await release.wait()

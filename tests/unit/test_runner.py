@@ -26,6 +26,8 @@ class _EndTurnProvider:
         tool_schemas: list[dict[str, object]],
         bus: EventBus,
         run_id: str,
+        *,
+        step: int = 0,
     ) -> LlmResponse:
         return LlmResponse(stop_reason="end_turn", text="done")
 
@@ -42,6 +44,8 @@ class _LoopingProvider:
         tool_schemas: list[dict[str, object]],
         bus: EventBus,
         run_id: str,
+        *,
+        step: int = 0,
     ) -> LlmResponse:
         self._call += 1
         tc = ToolCallBlock(id=f"t{self._call}", name="unknown_tool", input={})
@@ -199,6 +203,8 @@ async def test_cancelled_run_persists_closing_events_and_reraises(tmp_path: Path
             tool_schemas: list[dict[str, object]],
             bus: EventBus,
             run_id: str,
+            *,
+            step: int = 0,
         ) -> LlmResponse:
             entered.set()
             await asyncio.Event().wait()

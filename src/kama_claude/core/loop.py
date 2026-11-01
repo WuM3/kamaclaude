@@ -46,6 +46,7 @@ class AgentLoop:
                         tool_schemas=self._registry.tool_schemas(),
                         bus=self._bus,
                         run_id=context.run_id,
+                        step=context.step,
                     )
                 except Exception as exc:
                     logger.error("LLM request failed: %s", exc)
@@ -73,6 +74,7 @@ class AgentLoop:
 
                 # 同一轮既完成目标又到达上限时，以完成目标为准。
                 if response.stop_reason == "end_turn":
+                    context.result = response.text or ""
                     context.mark_success()
                 elif context.step >= context.max_steps:
                     context.mark_failed("exceeded_max_steps")

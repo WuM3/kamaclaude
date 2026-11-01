@@ -14,7 +14,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from kama_claude.core import daemon, runner
-from kama_claude.core.config import KamaConfig
+from kama_claude.core.config import KamaConfig, TraceConfig
 from kama_claude.core.daemon import CoreApp
 from kama_claude.core.events.bus import EventBus
 from kama_claude.core.ipc.client import SocketClient
@@ -22,7 +22,7 @@ from kama_claude.core.ipc.server import SocketServer
 from kama_claude.core.llm.types import LlmResponse
 
 
-@pytest.mark.parametrize("active_run", [False, True])
+@pytest.mark.parametrize("active_runs", [0, 2])
 # 功能：Windows 取消主任务时关闭所有客户端，有运行中的 Agent 时先落盘并发送取消结束事件
 # 设计：保留真实 Core、TCP 与事件文件，仅替换模型，覆盖空闲和正在执行任务两种退出状态
 async def test_core_cancellation_closes_clients_and_finishes_run(
@@ -30,10 +30,11 @@ async def test_core_cancellation_closes_clients_and_finishes_run(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
-    active_run: bool,
+    active_runs: int,
 ) -> None:
     ready, entered = asyncio.Event(), asyncio.Event()
-    config = KamaConfig(port=free_port)
+    entered_runs: set[str] = set()
+    config = KamaConfig(port=free_port, trace=TraceConfig(file=str(tmp_path / "trace.jsonl")))
     server: SocketServer | None = None
 
     class WaitingProvider:
@@ -44,8 +45,12 @@ async def test_core_cancellation_closes_clients_and_finishes_run(
             tool_schemas: list[dict[str, object]],
             bus: EventBus,
             run_id: str,
+            *,
+            step: int = 0,
         ) -> LlmResponse:
-            entered.set()
+            entered_runs.add(run_id)
+            if len(entered_runs) == active_runs:
+                entered.set()
             await asyncio.Event().wait()
             raise AssertionError("Model call should have been cancelled")
 
@@ -57,9 +62,9 @@ async def test_core_cancellation_closes_clients_and_finishes_run(
             return address
 
     # 保存实际服务对象，供退出后检查是否仍有连接任务
-    def create_server(host: str, port: int, broadcaster: Any) -> SocketServer:
+    def create_server(host: str, port: int, broadcaster: Any, trace: Any = None) -> SocketServer:
         nonlocal server
-        server = ReadyServer(host, port, broadcaster)
+        server = ReadyServer(host, port, broadcaster, trace=trace)
         return server
 
     monkeypatch.chdir(tmp_path)
@@ -91,10 +96,11 @@ async def test_core_cancellation_closes_clients_and_finishes_run(
             loops.append(asyncio.create_task(client.run_event_loop()))
         await clients[0].send_command("event.subscribe", {"topics": ["*"]})
         await clients[1].send_command("core.ping", {"client": "idle-client"})
-        run_id = None
-        if active_run:
+        run_ids = []
+        for _ in range(active_runs):
             result = await clients[1].send_command("agent.run", {"goal": "Wait for cancellation"})
-            run_id = result["run_id"]
+            run_ids.append(result["run_id"])
+        if active_runs:
             await asyncio.wait_for(entered.wait(), 2)
 
         task.cancel()
@@ -104,19 +110,26 @@ async def test_core_cancellation_closes_clients_and_finishes_run(
         assert server is not None and not server._connections
         assert "shutting down" in caplog.messages
         assert "shutdown complete" in caplog.messages
-        if active_run:
+        records = [json.loads(line) for line in (tmp_path / "trace.jsonl").read_text(encoding="utf-8").splitlines()]
+        assert any(record["kind"] == "command" for record in records)
+        assert any(record["kind"] == "response" for record in records)
+        assert not core._running_runs
+        if active_runs:
+            assert {record["layer"] for record in records} == {"ipc", "event", "llm"}
+            assert any(record["kind"] == "push" for record in records)
             assert core._current_run_task is not None and core._current_run_task.cancelled()
-            assert events[-1]["type"] == "run.finished"
-            assert events[-1]["reason"] == "cancelled"
-            assert events[-1]["run_id"] == run_id
-            persisted = [
-                json.loads(line)
-                for line in (tmp_path / "runs" / run_id / "events.jsonl")
-                .read_text(encoding="utf-8")
-                .splitlines()
-            ]
-            assert persisted[-1]["type"] == "run.finished"
-            assert persisted[-1]["reason"] == "cancelled"
+            finished = {event["run_id"]: event for event in events if event["type"] == "run.finished"}
+            assert set(finished) == set(run_ids)
+            for run_id in run_ids:
+                assert finished[run_id]["reason"] == "cancelled"
+                persisted = [
+                    json.loads(line)
+                    for line in (tmp_path / "runs" / run_id / "events.jsonl")
+                    .read_text(encoding="utf-8")
+                    .splitlines()
+                ]
+                assert persisted[-1]["type"] == "run.finished"
+                assert persisted[-1]["reason"] == "cancelled"
     finally:
         await asyncio.gather(*(client.close() for client in clients))
         await asyncio.gather(*loops, return_exceptions=True)
@@ -132,8 +145,10 @@ def test_core_entrypoint_sigint_exits_without_traceback() -> None:
         """
         import asyncio
         import signal
+        import tempfile
+        from pathlib import Path
         from kama_claude.core import daemon
-        from kama_claude.core.config import KamaConfig, LoggingConfig
+        from kama_claude.core.config import KamaConfig, LoggingConfig, TraceConfig
         from kama_claude.core.ipc.server import SocketServer
 
         original_start = SocketServer.start
@@ -153,8 +168,12 @@ def test_core_entrypoint_sigint_exits_without_traceback() -> None:
             return address
 
         SocketServer.start = start_with_clients
-        daemon.get_config = lambda: KamaConfig(port=0, logging=LoggingConfig(file=''))
-        daemon.run()
+        with tempfile.TemporaryDirectory(prefix='kama-shutdown-') as trace_dir:
+            daemon.get_config = lambda: KamaConfig(
+                port=0, logging=LoggingConfig(file=''),
+                trace=TraceConfig(file=str(Path(trace_dir) / 'trace.jsonl')),
+            )
+            daemon.run()
         print('CLEAN_EXIT')
         """
     )

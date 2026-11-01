@@ -7,7 +7,7 @@ import pytest
 
 from kama_claude.core import app as app_module
 from kama_claude.core.app import CoreApp
-from kama_claude.core.config import KamaConfig
+from kama_claude.core.config import KamaConfig, TraceConfig
 from kama_claude.core.transport.socket_server import SocketServer
 
 
@@ -25,8 +25,12 @@ async def test_run_registers_ping_and_stops_on_cancellation(
     server = MagicMock(spec=SocketServer)
     server.start = AsyncMock(side_effect=start_server)
     server.stop = AsyncMock()
-    monkeypatch.setattr(app_module, "SocketServer", lambda host, port, broadcaster=None: server)
-    monkeypatch.setattr(app_module, "get_config", KamaConfig)
+    monkeypatch.setattr(
+        app_module, "SocketServer", lambda host, port, broadcaster=None, trace=None: server
+    )
+    monkeypatch.setattr(
+        app_module, "get_config", lambda: KamaConfig(trace=TraceConfig(enabled=False))
+    )
     monkeypatch.setattr(app_module, "setup_logging", lambda config: None)
     monkeypatch.setattr(
         asyncio.get_running_loop(),

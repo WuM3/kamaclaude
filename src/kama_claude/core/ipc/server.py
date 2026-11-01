@@ -5,6 +5,7 @@ import json
 import logging
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
+from datetime import UTC, datetime
 from typing import Any
 
 from pydantic import BaseModel, ValidationError
@@ -16,11 +17,15 @@ from kama_claude.core.ipc.protocol import (
     INVALID_REQUEST,
     METHOD_NOT_FOUND,
     PARSE_ERROR,
+    HandlerError,
     IpcError,
+    JsonRpcError,
     JsonRpcRequest,
     JsonRpcSuccess,
     make_error,
 )
+from kama_claude.core.trace.record import TraceRecord
+from kama_claude.core.trace.writer import TraceWriter
 
 logger = logging.getLogger(__name__)
 
@@ -41,13 +46,18 @@ _MAX_LINE_BYTES = 1 * 1024 * 1024  # 1 MB per frame
 class SocketServer:
     # 保存监听地址和方法注册表
     def __init__(
-        self, host: str, port: int, broadcaster: IpcEventBroadcaster | None = None
+        self,
+        host: str,
+        port: int,
+        broadcaster: IpcEventBroadcaster | None = None,
+        trace: TraceWriter | None = None,
     ) -> None:
         self._host = host
         self._port = port
         self._handlers: dict[str, CommandHandler] = {}
         self._server: asyncio.AbstractServer | None = None
         self._broadcaster = broadcaster
+        self._trace = trace
         self._connections: dict[asyncio.StreamWriter, asyncio.Task[None]] = {}
         self._closing = False
 
@@ -159,7 +169,18 @@ class SocketServer:
             await self._send(writer, make_error(None, INVALID_REQUEST, "Invalid Request", str(e)))
             return
 
-        # 最重要的衔接
+        if self._trace is not None:
+            self._trace.emit(
+                TraceRecord(
+                    ts=datetime.now(UTC).isoformat(),
+                    direction="CLIENT→CORE",
+                    layer="ipc",
+                    kind="command",
+                    client_id=str(writer.get_extra_info("peername", "<unknown>")),
+                    data={"method": req.method, "id": req.id, "params": req.params},
+                )
+            )
+
         handler = self._handlers.get(req.method)
         if handler is None:
             await self._send(
@@ -173,6 +194,9 @@ class SocketServer:
             result = await handler(req.params)
         except IpcError as exc:
             await self._send(writer, make_error(req.id, exc.code, exc.message))
+            return
+        except HandlerError as exc:
+            await self._send(writer, make_error(req.id, exc.code, str(exc), exc.data))
             return
         except ValidationError as e:
             await self._send(
@@ -192,3 +216,14 @@ class SocketServer:
     async def _send(self, writer: asyncio.StreamWriter, msg: BaseModel) -> None:
         writer.write(msg.model_dump_json().encode() + b"\n")
         await writer.drain()
+        if self._trace is not None:
+            self._trace.emit(
+                TraceRecord(
+                    ts=datetime.now(UTC).isoformat(),
+                    direction="CORE→CLIENT",
+                    layer="ipc",
+                    kind="error" if isinstance(msg, JsonRpcError) else "response",
+                    client_id=str(writer.get_extra_info("peername", "<unknown>")),
+                    data=msg.model_dump(),
+                )
+            )
