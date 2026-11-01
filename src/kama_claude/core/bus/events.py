@@ -7,20 +7,24 @@ from pydantic import Discriminator
 from kama_claude.core.bus.base import ProtocolModel
 
 
-class CoreStartedEvent(ProtocolModel):
+class SequencedEvent(ProtocolModel):
+    seq: int = 0
+
+
+class CoreStartedEvent(SequencedEvent):
     type: Literal["core.started"] = "core.started"
     listen_addr: str  # e.g. "127.0.0.1:7437"
     version: str
 
 
-class RunStartedEvent(ProtocolModel):
+class RunStartedEvent(SequencedEvent):
     type: Literal["run.started"] = "run.started"
     run_id: str
     goal: str
     ts: str  # ISO 8601
 
 
-class RunFinishedEvent(ProtocolModel):
+class RunFinishedEvent(SequencedEvent):
     type: Literal["run.finished"] = "run.finished"
     run_id: str
     status: str  # "success" | "failed"
@@ -29,21 +33,21 @@ class RunFinishedEvent(ProtocolModel):
     ts: str
 
 
-class StepStartedEvent(ProtocolModel):
+class StepStartedEvent(SequencedEvent):
     type: Literal["step.started"] = "step.started"
     run_id: str
     step: int
     ts: str
 
 
-class StepFinishedEvent(ProtocolModel):
+class StepFinishedEvent(SequencedEvent):
     type: Literal["step.finished"] = "step.finished"
     run_id: str
     step: int
     ts: str
 
 
-class ToolCallStartedEvent(ProtocolModel):
+class ToolCallStartedEvent(SequencedEvent):
     type: Literal["tool.call_started"] = "tool.call_started"
     run_id: str
     tool_use_id: str
@@ -52,7 +56,7 @@ class ToolCallStartedEvent(ProtocolModel):
     ts: str
 
 
-class ToolCallFinishedEvent(ProtocolModel):
+class ToolCallFinishedEvent(SequencedEvent):
     type: Literal["tool.call_finished"] = "tool.call_finished"
     run_id: str
     tool_use_id: str
@@ -61,7 +65,7 @@ class ToolCallFinishedEvent(ProtocolModel):
     ts: str
 
 
-class ToolCallFailedEvent(ProtocolModel):
+class ToolCallFailedEvent(SequencedEvent):
     type: Literal["tool.call_failed"] = "tool.call_failed"
     run_id: str
     tool_use_id: str
@@ -72,14 +76,14 @@ class ToolCallFailedEvent(ProtocolModel):
     ts: str
 
 
-class LlmTokenEvent(ProtocolModel):
+class LlmTokenEvent(SequencedEvent):
     type: Literal["llm.token"] = "llm.token"
     run_id: str
     token: str
     ts: str
 
 
-class LlmUsageEvent(ProtocolModel):
+class LlmUsageEvent(SequencedEvent):
     type: Literal["llm.usage"] = "llm.usage"
     run_id: str
     input_tokens: int
@@ -89,7 +93,7 @@ class LlmUsageEvent(ProtocolModel):
     ts: str
 
 
-class LlmModelSelectedEvent(ProtocolModel):
+class LlmModelSelectedEvent(SequencedEvent):
     type: Literal["llm.model_selected"] = "llm.model_selected"
     run_id: str
     model: str
@@ -97,7 +101,7 @@ class LlmModelSelectedEvent(ProtocolModel):
     ts: str
 
 
-class LogLineEvent(ProtocolModel):
+class LogLineEvent(SequencedEvent):
     type: Literal["log.line"] = "log.line"
     run_id: str
     level: str  # "DEBUG" | "INFO" | "WARNING" | "ERROR"

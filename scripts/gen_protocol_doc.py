@@ -7,7 +7,15 @@ import json
 import sys
 from pathlib import Path
 
-from kama_claude.core.bus.commands import PingCommand, PongResult
+from kama_claude.core.bus.commands import (
+    AgentRunCommand,
+    AgentRunResult,
+    EventSubscribeCommand,
+    EventSubscribeResult,
+    PingCommand,
+    PongResult,
+)
+from kama_claude.core.bus.envelope import EventPushEnvelope
 from kama_claude.core.bus.events import (
     CoreStartedEvent,
     LlmModelSelectedEvent,
@@ -51,8 +59,11 @@ def _model_section(name: str, model: type, example: dict | None = None) -> str: 
     return f"### {name}\n{table}{schema_block}{example_block}"
 
 
-# 汇总 S0 通信协议与 S1 运行事件，并生成标准错误码说明
+# 汇总 S2 的命令、事件推送与严格校验规则
 def generate() -> str:
+    run_id = "20260516-100000-abc123"
+    ts = "2026-05-16T10:00:00.001Z"
+
     ping_req_example = {
         "jsonrpc": "2.0",
         "id": "u-1",
@@ -65,12 +76,46 @@ def generate() -> str:
         "result": {
             "server_version": "0.0.1",
             "uptime_ms": 12,
-            "received_at": "2026-05-11T07:31:14.022Z",
+            "received_at": ts,
         },
     }
-
-    run_id = "20260511-161020-abc123"
-    ts = "2026-05-11T16:10:20.001Z"
+    agent_run_req_example = {
+        "jsonrpc": "2.0",
+        "id": "u-2",
+        "method": "agent.run",
+        "params": {"goal": "总结 README.md 的主要章节"},
+    }
+    agent_run_resp_example = {
+        "jsonrpc": "2.0",
+        "id": "u-2",
+        "result": {"run_id": run_id},
+    }
+    subscribe_req_example = {
+        "jsonrpc": "2.0",
+        "id": "u-3",
+        "method": "event.subscribe",
+        "params": {
+            "topics": ["run.*", "step.*", "tool.*", "llm.token"],
+            "scope": "global",
+            "replay_from_run": None,
+        },
+    }
+    subscribe_resp_example = {
+        "jsonrpc": "2.0",
+        "id": "u-3",
+        "result": {"subscription_id": "sub-abc123", "replayed_count": 0},
+    }
+    event_push_example = {
+        "jsonrpc": "2.0",
+        "method": "event.push",
+        "params": {"event": {
+            "type": "step.started",
+            "run_id": run_id,
+            "step": 1,
+            "seq": 2,
+            "ts": ts,
+        }},
+    }
 
     sections = [
         "# Wire Protocol\n\n",
@@ -78,18 +123,31 @@ def generate() -> str:
         "## Transport\n\n",
         "- TCP loopback `127.0.0.1:7437` (override via `KAMA_HOST` / `KAMA_PORT`)\n",
         "- Each message is one `\\n`-terminated JSON line (NDJSON)\n",
-        "- Commands use JSON-RPC 2.0; S1 agent runs execute in the CLI process\n",
-        "- S1 run events are persisted locally; IPC event forwarding starts in S2\n",
+        "- Commands use JSON-RPC 2.0; agent runs execute in the daemon process\n",
+        "- Events use JSON-RPC `event.push` notifications and are persisted to events.jsonl\n",
         "- Models use strict validation and reject unknown fields\n\n",
+        "- Each run event has an increasing `seq`; `after_seq` resumes replay without duplicates\n\n",
         "## Commands\n\n",
+        "All commands are sent as JSON-RPC 2.0 requests. The top-level `method` field is used for routing.\n\n",
         _model_section("PingCommand", PingCommand, ping_req_example),
         "\n",
         _model_section("PongResult", PongResult, pong_resp_example),
+        "\n",
+        _model_section("AgentRunCommand", AgentRunCommand, agent_run_req_example),
+        "\n",
+        _model_section("AgentRunResult", AgentRunResult, agent_run_resp_example),
+        "\n",
+        _model_section("EventSubscribeCommand", EventSubscribeCommand, subscribe_req_example),
+        "\n",
+        _model_section("EventSubscribeResult", EventSubscribeResult, subscribe_resp_example),
+        "\n## Server Push\n\n",
+        "Events pushed from daemon to subscribed clients over the same TCP connection.\n\n",
+        _model_section("EventPushEnvelope", EventPushEnvelope, event_push_example),
         "\n## IPC Events\n\n",
-        "Daemon event definitions reserved for IPC forwarding in S2+.\n\n",
+        "CoreStartedEvent is a reserved model; Core currently logs startup without publishing it.\n\n",
         _model_section("CoreStartedEvent", CoreStartedEvent),
         "\n## Run Events\n\n",
-        "Events written to `runs/<run_id>/events.jsonl` (and forwarded over IPC in S2+).\n\n",
+        "Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscribed clients.\n\n",
         _model_section("RunStartedEvent", RunStartedEvent,
             {"type": "run.started", "run_id": run_id, "goal": "总结 README.md", "ts": ts}),
         "\n",
@@ -138,6 +196,7 @@ def generate() -> str:
         "| -32601 | Method Not Found | Unknown method |\n",
         "| -32602 | Invalid Params | Parameter validation failed |\n",
         "| -32603 | Internal Error | Handler raised an unhandled exception |\n",
+        "| -32000 | Run Already Active | Another run is already in progress |\n",
     ]
     return "".join(sections)
 

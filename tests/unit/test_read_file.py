@@ -22,11 +22,15 @@ async def test_file_not_found_raises(tmp_path: Path, monkeypatch: pytest.MonkeyP
         await ReadFileTool().invoke({"path": "missing.txt"})
 
 
+# 功能：验证包含 `..` 的路径被拒绝并抛出 PermissionError
+# 设计：传入 `"../secret.txt"` 这种最典型的目录遍历形式，确认安全边界第一道防线有效
 async def test_path_traversal_dotdot_raises() -> None:
     with pytest.raises(PermissionError):
         await ReadFileTool().invoke({"path": "../secret.txt"})
 
 
+# 功能：验证多级路径中嵌入的 `..` 经过路径规范化后也被正确检测
+# 设计：使用 `"subdir/../../etc/passwd"` 测试路径 resolve 后的深度遍历，确认单层 `..` 过滤不足以覆盖此情况
 async def test_path_traversal_nested_raises() -> None:
     with pytest.raises(PermissionError):
         await ReadFileTool().invoke({"path": "subdir/../../etc/passwd"})

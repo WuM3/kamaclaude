@@ -10,6 +10,8 @@ from kama_claude.core.config import get_config
 from kama_claude.core.logging_setup import setup_logging
 
 app = typer.Typer(help="KamaClaude CLI", add_completion=False)
+core_app = typer.Typer(help="Manage the core daemon", no_args_is_help=True)
+app.add_typer(core_app, name="core")
 
 
 @app.callback(invoke_without_command=True)
@@ -36,7 +38,7 @@ def ping() -> None:
 
 
 @app.command("run", help="Run an agent task")
-# 加载配置并在当前进程执行 Agent，仅在运行任务时加载模型依赖
+# 加载配置并通过 TCP 向 Core 提交目标，等待任务结束事件
 def run(
     goal: Annotated[str, typer.Option("--goal", help="Goal for the agent to accomplish")],
 ) -> None:
@@ -45,6 +47,32 @@ def run(
     config = get_config()
     setup_logging(config)
     cmd_run(goal, config)
+
+
+@core_app.command("start", help="Start the daemon in the background")
+# 加载配置并启动后台 Core
+def core_start() -> None:
+    from kama_claude.cli.commands.core import cmd_core_start
+
+    config = get_config()
+    setup_logging(config)
+    cmd_core_start(config)
+
+
+@core_app.command("stop", help="Stop the running daemon")
+# 加载配置并停止后台 Core
+def core_stop() -> None:
+    from kama_claude.cli.commands.core import cmd_core_stop
+
+    cmd_core_stop(get_config())
+
+
+@core_app.command("status", help="Show daemon status")
+# 加载配置并查询后台 Core 的连接状态
+def core_status() -> None:
+    from kama_claude.cli.commands.core import cmd_core_status
+
+    cmd_core_status(get_config())
 
 
 # CLI 主入口：由 Typer 解析参数并分发子命令

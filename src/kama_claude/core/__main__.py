@@ -1,3 +1,3 @@
-from kama_claude.core.app import run
+from kama_claude.core.daemon import run
 
 run()
