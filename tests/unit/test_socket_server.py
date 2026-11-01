@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import socket
 from unittest.mock import AsyncMock, MagicMock
 
@@ -67,3 +68,137 @@ async def test_oversized_line_returns_error(monkeypatch: pytest.MonkeyPatch) -> 
     assert response.id is None
     assert response.error.code == INVALID_REQUEST
     assert response.error.message == "Request too large"
+
+
+# 功能：服务停止时主动断开全部已有客户端，并完成连接任务的清理
+# 设计：保留三条真实 TCP 连接直到 stop 返回，复现 Python 3.12 等待活动连接导致的超时
+async def test_stop_closes_connected_clients() -> None:
+    server = SocketServer("127.0.0.1", _free_port())
+
+    # 用一次响应确认连接处理任务已启动，随后让客户端保持空闲
+    async def echo(params: dict[str, object]) -> dict[str, object]:
+        return params
+
+    server.register("echo", echo)
+    await server.start()
+    clients: list[tuple[asyncio.StreamReader, asyncio.StreamWriter]] = []
+    try:
+        for index in range(3):
+            reader, writer = await asyncio.open_connection(server._host, server._port)
+            clients.append((reader, writer))
+            writer.write(
+                json.dumps(
+                    {"jsonrpc": "2.0", "id": str(index), "method": "echo", "params": {}}
+                ).encode()
+                + b"\n"
+            )
+            await writer.drain()
+            await asyncio.wait_for(reader.readline(), 1)
+
+        await asyncio.wait_for(server.stop(), 3)
+        for reader, _ in clients:
+            assert await asyncio.wait_for(reader.read(), 1) == b""
+        assert not server._connections
+        with pytest.raises(OSError):
+            await asyncio.open_connection(server._host, server._port)
+        await server.stop()
+    finally:
+        for _, writer in clients:
+            writer.close()
+        await asyncio.gather(*(writer.wait_closed() for _, writer in clients))
+        await server.stop()
+
+
+# 功能：服务停止时取消仍在等待的请求处理函数，客户端及时收到断开
+# 设计：用事件固定请求停在 handler 内，覆盖仅关闭 socket 无法结束的连接处理任务
+async def test_stop_cancels_in_progress_connection_handler() -> None:
+    entered, cancelled = asyncio.Event(), asyncio.Event()
+    server = SocketServer("127.0.0.1", _free_port())
+
+    # 模拟正在等待外部结果的命令，取消时记录清理已执行
+    async def blocked(params: dict[str, object]) -> None:
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    server.register("blocked", blocked)
+    await server.start()
+    reader, writer = await asyncio.open_connection(server._host, server._port)
+    try:
+        writer.write(b'{"jsonrpc":"2.0","id":"1","method":"blocked","params":{}}\n')
+        await writer.drain()
+        await asyncio.wait_for(entered.wait(), 1)
+        await asyncio.wait_for(server.stop(), 3)
+        assert cancelled.is_set()
+        assert await asyncio.wait_for(reader.read(), 1) == b""
+        assert not server._connections
+    finally:
+        writer.close()
+        await writer.wait_closed()
+        await server.stop()
+
+
+# 功能：开始关闭后，已有连接也不能提交新的命令
+# 设计：先完成握手再关闭监听，通过同一连接发送请求，检查 handler 不再执行
+async def test_close_prevents_new_commands_on_existing_connection() -> None:
+    server = SocketServer("127.0.0.1", _free_port())
+    handler = AsyncMock(return_value={})
+    server.register("probe", handler)
+    await server.start()
+    reader, writer = await asyncio.open_connection(server._host, server._port)
+    request = b'{"jsonrpc":"2.0","id":"1","method":"probe","params":{}}\n'
+    try:
+        writer.write(request)
+        await writer.drain()
+        await asyncio.wait_for(reader.readline(), 1)
+        server.close()
+        writer.write(request)
+        await writer.drain()
+        assert await asyncio.wait_for(reader.readline(), 1) == b""
+        handler.assert_awaited_once()
+    finally:
+        writer.close()
+        await writer.wait_closed()
+        await server.stop()
+
+
+# 功能：连接正常关闭超时时，强制释放底层传输并移除连接登记
+# 设计：直接模拟 wait_closed 超时，验证兜底动作而不依赖操作系统缓冲区大小
+async def test_connection_close_timeout_aborts_transport() -> None:
+    server = SocketServer("127.0.0.1", 0)
+    reader = asyncio.StreamReader()
+    reader.feed_eof()
+    writer = MagicMock(spec=asyncio.StreamWriter)
+    writer.wait_closed = AsyncMock(side_effect=TimeoutError)
+
+    await server._handle_connection(reader, writer)
+
+    writer.transport.abort.assert_called_once()
+    assert not server._connections
+
+
+# 功能：连接已经进入关闭阶段时，再收到取消也会释放底层传输
+# 设计：将连接固定在 wait_closed 中再取消任务，覆盖服务 stop 与连接自行清理重叠的情况
+async def test_cancellation_during_connection_close_aborts_transport() -> None:
+    server = SocketServer("127.0.0.1", 0)
+    reader = asyncio.StreamReader()
+    reader.feed_eof()
+    writer = MagicMock(spec=asyncio.StreamWriter)
+    closing = asyncio.Event()
+
+    # 保持连接关闭尚未完成，等待测试明确发出取消
+    async def wait_closed() -> None:
+        closing.set()
+        await asyncio.Event().wait()
+
+    writer.wait_closed = wait_closed
+    task = asyncio.create_task(server._handle_connection(reader, writer))
+    await asyncio.wait_for(closing.wait(), 1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    writer.transport.abort.assert_called_once()
+    assert not server._connections

@@ -160,12 +160,22 @@ class CoreApp:
             await shutdown.wait()
         finally:
             logger.info("shutting down")
-            if self._current_run_task is not None and not self._current_run_task.done():
-                self._current_run_task.cancel()
-                await asyncio.gather(self._current_run_task, return_exceptions=True)
-            await asyncio.gather(*self._maintenance_tasks, return_exceptions=True)
-            await self._broadcaster.close()
-            await server.stop()
+            server.close()
+            try:
+                if self._current_run_task is not None and not self._current_run_task.done():
+                    self._current_run_task.cancel()
+                    await asyncio.gather(self._current_run_task, return_exceptions=True)
+                await asyncio.gather(*self._maintenance_tasks, return_exceptions=True)
+                try:
+                    await self._broadcaster.flush()
+                except TimeoutError:
+                    logger.warning("IPC event delivery timed out during shutdown")
+            finally:
+                try:
+                    await self._broadcaster.close()
+                finally:
+                    await server.stop()
+            logger.info("shutdown complete")
 
 
 # 同步入口：启动 CoreApp 事件循环

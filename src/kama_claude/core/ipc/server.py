@@ -48,6 +48,8 @@ class SocketServer:
         self._handlers: dict[str, CommandHandler] = {}
         self._server: asyncio.AbstractServer | None = None
         self._broadcaster = broadcaster
+        self._connections: dict[asyncio.StreamWriter, asyncio.Task[None]] = {}
+        self._closing = False
 
     # 注册一个方法名对应的命令处理函数
     def register(self, method: str, handler: CommandHandler) -> None:
@@ -64,6 +66,7 @@ class SocketServer:
             pass
 
         # 真正启动监听
+        self._closing = False
         self._server = await asyncio.start_server(
             self._handle_connection,
             host=self._host,
@@ -72,11 +75,22 @@ class SocketServer:
         )
         return f"{self._host}:{self._port}"
 
-    # 关闭服务器，最多等待 2 秒
+    # 停止接收新连接和新命令，保留已有连接供退出事件发送
+    def close(self) -> None:
+        self._closing = True
+        if self._server is not None:
+            self._server.close()
+
+    # 关闭全部客户端并回收连接任务，再等待监听服务完全停止
     async def stop(self) -> None:
+        self.close()
         if self._server is None:
             return
-        self._server.close()
+        connections = list(self._connections.items())
+        for writer, task in connections:
+            writer.close()
+            task.cancel()
+        await asyncio.gather(*(task for _, task in connections), return_exceptions=True)
         await asyncio.wait_for(self._server.wait_closed(), timeout=2.0)
 
     # 处理单个客户端连接，完成后关闭写流
@@ -85,19 +99,32 @@ class SocketServer:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
+        task = asyncio.current_task()
+        assert task is not None
+        self._connections[writer] = task
         peer = writer.get_extra_info("peername", "<unknown>")
         logger.debug("client connected: %s", peer)
         try:
+            if self._closing:
+                return
             await self._read_loop(reader, writer)
+        except OSError:
+            logger.debug("client connection lost: %s", peer)
         finally:
-            if self._broadcaster is not None:
-                self._broadcaster.unsubscribe(writer)
-            writer.close()
             try:
-                await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
-            except TimeoutError:
-                pass
-            logger.debug("client disconnected: %s", peer)
+                if self._broadcaster is not None:
+                    self._broadcaster.unsubscribe(writer)
+                writer.close()
+                try:
+                    await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
+                except asyncio.CancelledError:
+                    writer.transport.abort()
+                    raise
+                except (OSError, TimeoutError):
+                    writer.transport.abort()
+            finally:
+                self._connections.pop(writer, None)
+                logger.debug("client disconnected: %s", peer)
 
     # 持续读取换行分隔的 JSON 行并逐行分发处理
     async def _read_loop(
@@ -113,7 +140,7 @@ class SocketServer:
                 await self._send(writer, make_error(None, INVALID_REQUEST, "Request too large"))
                 return
 
-            if not line:
+            if not line or self._closing:
                 return
 
             await self._handle_line(line, writer)
