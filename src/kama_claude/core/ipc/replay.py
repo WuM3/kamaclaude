@@ -48,6 +48,7 @@ class EventReplay:
                     continue
                 if not broadcaster._matches_scope(event.get("run_id"), scope):
                     continue
+                #负责把事件写到对应客户端的 IPC 连接中。
                 await broadcaster.send_replay(writer, event)
                 count += 1
                 if count % 64 == 0:

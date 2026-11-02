@@ -93,6 +93,7 @@ class CoreApp:
     async def _subscribe_handler(self, params: dict[str, Any]) -> EventSubscribeResult:
         cmd = EventSubscribeCommand.model_validate(params)
         writer = get_connection_writer()
+        #将 writer 理解为服务端向当前客户端发送消息的写入通道。
 
         replayed_count = 0
         sub_id = self._broadcaster.subscribe(
@@ -100,6 +101,7 @@ class CoreApp:
             cmd.topics,
             cmd.scope,
             paused=cmd.replay_from_run is not None,
+            #replay_from_run	指定需要重放哪个任务的历史事件
         )
         if cmd.replay_from_run is not None:
             try:
@@ -112,6 +114,7 @@ class CoreApp:
                     after_seq=cmd.after_seq,
                     scope=cmd.scope,
                 )
+                #pause后重新激活
                 self._broadcaster.activate(sub_id, cmd.replay_from_run, high_watermark)
             except BaseException:
                 self._broadcaster.unsubscribe(writer)

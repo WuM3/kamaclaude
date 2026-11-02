@@ -76,6 +76,7 @@ async def _run_async(goal: str, config: KamaConfig) -> int:
     buffered: list[dict[str, Any]] = []
 
     # 在取得本次 run_id 前暂存事件，之后过滤其他客户端发起的任务
+    #on_event(event)＝“现在收到这条事件了，请处理它。”
     async def on_event(event: dict[str, Any]) -> None:
         nonlocal exit_code
         if run_id is None:

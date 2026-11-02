@@ -29,5 +29,8 @@ class EventBus:
             seq = self._sequences.get(run_id, 0) + 1
             event.seq = seq
             self._sequences[run_id] = seq
+
+        #   Broadcaster 调用。这里的 handler 会取到提前登记好的 Broadcaster.handle。
+        #   同一行 await handler(event)，既是 Broadcaster 的调用位置，也是 EventWriter 的调用位置。
         for handler in list(self._subscribers):
             await handler(event)

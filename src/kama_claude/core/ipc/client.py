@@ -107,7 +107,7 @@ class SocketClient:
         finally:
             self._fail_pending()
 
-    # 优先识别 event.push 通知，再按 id 配对命令响应；兼容旧事件信封
+    # 异步 IPC 消息分发函数。接收到一条消息后，判断它是事件通知还是请求响应，然后交给对应的处理逻辑。
     async def _dispatch(self, message: bytes | dict[str, Any]) -> None:
         try:
             msg = json.loads(message) if isinstance(message, bytes) else message
@@ -126,6 +126,7 @@ class SocketClient:
         if isinstance(event, dict):
             run_id, seq = event.get("run_id"), event.get("seq")
             if isinstance(run_id, str) and isinstance(seq, int) and seq > 0:
+                #去重与过滤旧事件，并不保证事件连续。比如从 3 直接跳到 6，也会处理。
                 if seq <= self._last_sequences.get(run_id, 0):
                     return
             for handler in list(self._event_handlers):
@@ -134,6 +135,7 @@ class SocketClient:
                 self._last_sequences[run_id] = seq
             return
 
+        #处理请求响应：找到对应的 Future
         request_id = msg.get("id")
         future = self._pending.pop(request_id, None) if isinstance(request_id, str) else None
         if future is None or future.done():
@@ -142,3 +144,9 @@ class SocketClient:
             future.set_exception(IpcError.from_response(msg["error"]))
         else:
             future.set_result(msg.get("result") or {})
+    #总结：_dispatch() 的本质是一个消息路由器。
+    #- 收到事件通知，就找到所有注册的 handler 并执行。
+    #- 收到请求响应，就根据 id 找到对应的 Future，把结果或异常交还给等待它的协程。
+
+    #事件通知：服务端主动向客户端推送某个事件，不需要客户端针对每条事件单独发起请求。
+    #请求响应：客户端主动发起请求，服务端处理完成后返回结果。
