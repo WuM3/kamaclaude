@@ -127,3 +127,18 @@ def test_manager_resumes_id_from_existing_files(tmp_path: Path) -> None:
     mgr2 = TaskManager(tmp_path)
     task = mgr2.create("third")
     assert task.id == 3
+
+
+# 功能：按 README 示例级联解除三项任务的依赖，同时保持后续任务为 pending
+# 设计：完成任务一后重新加载文件，分别验证完全解除和部分解除，排除仅修改内存的假成功
+def test_dependency_cascade_keeps_pending_and_remaining_dependencies(tmp_path: Path) -> None:
+    manager = TaskManager(tmp_path)
+    manager.create("任务一")
+    manager.create("任务二", blocked_by=[1])
+    manager.create("任务三", blocked_by=[1, 2])
+    manager.update(1, status="completed")
+
+    reloaded = TaskManager(tmp_path)
+    assert reloaded.get(2).blocked_by == []
+    assert reloaded.get(3).blocked_by == [2]
+    assert reloaded.get(2).status == reloaded.get(3).status == "pending"

@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
 import signal
 import subprocess
 import sys
+from pathlib import Path
 
 from kama_claude.core.tools.base import BaseTool, ToolResult
 
@@ -15,7 +17,9 @@ _DEFAULT_TIMEOUT = 60
 class BashTool(BaseTool):
     name = "bash"
     description = (
-        "Execute a shell command and return its output (stdout + stderr combined). "
+        "Execute a Bash command and return its output (stdout + stderr combined). "
+        "Bash syntax and pipelines are supported, including on Windows via Git Bash. "
+        "Use forward slashes in paths. Python commands use the same environment as the agent. "
         "Non-interactive only — commands requiring user input will hang and time out. "
         "Prefer short, focused commands. Output is truncated at 64 KB."
     )
@@ -33,6 +37,50 @@ class BashTool(BaseTool):
         },
         "required": ["command"],
     }
+
+    # 优先定位 Windows 的 Git Bash，其他平台从 PATH 查找实际 Bash
+    def _find_bash(self) -> str:
+        if sys.platform == "win32":
+            candidates: list[Path] = []
+            git = shutil.which("git")
+            if git is not None:
+                for root in list(Path(git).parents)[:3]:
+                    candidates.extend((root / "bin/bash.exe", root / "usr/bin/bash.exe"))
+            for key in ("ProgramFiles", "ProgramFiles(x86)"):
+                if root_dir := os.environ.get(key):
+                    candidates.append(Path(root_dir) / "Git/bin/bash.exe")
+            if local_dir := os.environ.get("LOCALAPPDATA"):
+                candidates.append(Path(local_dir) / "Programs/Git/bin/bash.exe")
+            for candidate in candidates:
+                if candidate.is_file():
+                    return str(candidate)
+        bash = shutil.which("bash")
+        if bash is not None and (
+            sys.platform != "win32"
+            or Path(bash).parent.name.lower() not in {"system32", "sysnative"}
+        ):
+            return bash
+        raise FileNotFoundError(
+            "Bash executable not found; install Git Bash on Windows or bash on Unix"
+        )
+
+    # 使用非交互 Bash 执行命令，保留当前 Python 环境并统一 Windows 子进程的 UTF-8 输出
+    async def _start_process(self, command: str) -> asyncio.subprocess.Process:
+        bash = Path(self._find_bash())
+        environment = os.environ.copy()
+        paths = [Path(sys.executable).parent, bash.parent, bash.parent.parent / "usr/bin"]
+        prefix = os.pathsep.join(str(path) for path in paths if path.is_dir())
+        environment["PATH"] = prefix + os.pathsep + environment.get("PATH", "")
+        if sys.platform == "win32":
+            environment.update(LANG="C.UTF-8", LC_ALL="C.UTF-8", PYTHONUTF8="1")
+        return await asyncio.create_subprocess_exec(
+            str(bash), "--noprofile", "--norc", "-c", command,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            env=environment,
+            start_new_session=sys.platform != "win32",
+            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+        )
 
     # 结束本工具启动的进程树并回收管道，避免超时或取消后留下后台命令
     async def _stop_process(self, proc: asyncio.subprocess.Process) -> None:
@@ -60,13 +108,7 @@ class BashTool(BaseTool):
         timeout = min(int(str(params.get("timeout") or _DEFAULT_TIMEOUT)), 120)
 
         try:
-            proc = await asyncio.create_subprocess_shell(
-                command,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-                start_new_session=sys.platform != "win32",
-                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
-            )
+            proc = await self._start_process(command)
             try:
                 stdout_bytes, _ = await asyncio.wait_for(
                     proc.communicate(), timeout=timeout
@@ -84,10 +126,10 @@ class BashTool(BaseTool):
         except Exception as exc:
             return ToolResult(content=str(exc), is_error=True, error_type="runtime_error")
 
-        output = stdout_bytes.decode("utf-8", errors="replace")
+        output = stdout_bytes[:_MAX_OUTPUT_BYTES].decode("utf-8", errors="replace")
         truncated = len(stdout_bytes) > _MAX_OUTPUT_BYTES
         if truncated:
-            output = output[:_MAX_OUTPUT_BYTES] + "\n[truncated]"
+            output += "\n[truncated]"
 
         returncode = proc.returncode or 0
         if returncode != 0:

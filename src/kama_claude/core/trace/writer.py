@@ -28,9 +28,9 @@ class TraceWriter:
             except asyncio.CancelledError:
                 pass
 
-    # 非阻塞地将 record 放入写入队列
+    # 将事件快照非阻塞地放入队列，后续上下文修改不会篡改历史记录
     def emit(self, record: TraceRecord) -> None:
-        self._queue.put_nowait(record)
+        self._queue.put_nowait(record.model_copy(deep=True))
 
     # 持续从队列读取 record 并追加写入文件
     async def _drain(self) -> None:

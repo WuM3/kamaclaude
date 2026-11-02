@@ -1,6 +1,12 @@
 from __future__ import annotations
 
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+from rich.markdown import Markdown
+from rich.text import Text
 from textual.widget import Widget
+from textual.widgets import Static
 
 from kama_claude.tui.app import KamaTuiApp, LLMStreamBlock, ToolCallBlock, _preview
 
@@ -107,7 +113,7 @@ def test_tool_call_started_and_finished() -> None:
         "params": {"command": "echo hi"},
         "run_id": "r", "ts": "t",
     })
-    assert "uid-1" in app._pending_tool_blocks  # type: ignore[attr-defined]
+    assert ("r", "uid-1") in app._pending_tool_blocks
 
     app._handle_event({
         "type": "tool.call_finished",
@@ -117,7 +123,7 @@ def test_tool_call_started_and_finished() -> None:
         "output": "hi",
         "run_id": "r", "ts": "t",
     })
-    assert "uid-1" not in app._pending_tool_blocks  # type: ignore[attr-defined]
+    assert ("r", "uid-1") not in app._pending_tool_blocks
     block = appended[0]
     assert isinstance(block, ToolCallBlock)
     assert block._finished  # type: ignore[attr-defined]
@@ -133,3 +139,94 @@ def test_unknown_event_silently_ignored() -> None:
 
     app._handle_event({"type": "some.unknown.type", "run_id": "r", "ts": "t"})
     assert appended == []
+
+
+# 功能：流式阶段保留原始 Markdown 文本，完成后只渲染一次 Markdown
+# 设计：分段传入标题和粗体语法，分别检查流中与流末的真实渲染对象，并验证重复结束不重绘
+def test_stream_defers_markdown_until_finished() -> None:
+    block = LLMStreamBlock()
+    block.append_token("# 总结\n\n**")
+    block.append_token("完成**")
+    assert block.content == "# 总结\n\n**完成**"
+    assert not isinstance(block.content, Markdown)
+
+    block.finish()
+    assert isinstance(block.content, Markdown)
+    assert block.content.markup == "# 总结\n\n**完成**"
+    update = Mock(wraps=block.update)
+    block.update = update
+    block.finish()
+    update.assert_not_called()
+
+
+# 功能：多个 Run 交错输出时各自复用流式块，其他运行和日志不会截断当前回复
+# 设计：交错发送两个运行的 token、日志和结束事件，检查组件数量及各块的独立 Markdown 收尾
+def test_interleaved_runs_keep_separate_stream_blocks() -> None:
+    app = KamaTuiApp("127.0.0.1", 9999)
+    blocks: list[Widget] = []
+    app._append = blocks.append
+    app._handle_event({"type": "llm.token", "run_id": "r1", "token": "# 一"})
+    app._handle_event({"type": "llm.token", "run_id": "r2", "token": "**二"})
+    app._handle_event({"type": "log.line", "run_id": "r1", "message": "仍在输出"})
+    app._handle_event({"type": "llm.token", "run_id": "r1", "token": "完成"})
+    app._handle_event({"type": "llm.token", "run_id": "r2", "token": "完成**"})
+    streams = [block for block in blocks if isinstance(block, LLMStreamBlock)]
+    assert len(streams) == 2
+    assert streams[0].content == "# 一完成"
+    assert streams[1].content == "**二完成**"
+    app._handle_event({"type": "step.finished", "run_id": "r1", "step": 1})
+    assert isinstance(streams[0].content, Markdown)
+    assert streams[1].content == "**二完成**"
+    app._handle_event({"type": "run.finished", "run_id": "r2", "status": "success"})
+    assert isinstance(streams[1].content, Markdown)
+
+
+# 功能：工具默认折叠参数和完整结果，点击后展开，再次点击收起
+# 设计：使用真实 Textual 挂载和鼠标事件，输出包含括号与中文，验证布局和转义均可实际工作
+async def test_tool_details_expand_on_click(monkeypatch: pytest.MonkeyPatch) -> None:
+    app = KamaTuiApp("127.0.0.1", 9999)
+    monkeypatch.setattr(app, "_socket_loop", AsyncMock())
+    block = ToolCallBlock("read_file", {"path": "隐藏参数.md"})
+    async with app.run_test(size=(100, 35)) as pilot:
+        app._append(block)
+        await pilot.pause()
+        summary = block.query_one(".summary", Static)
+        assert "running" in str(summary.content)
+        block.set_result("完整输出 [literal] **内容**", 12)
+        await pilot.pause()
+        assert "12ms" in str(summary.content)
+        assert "隐藏参数" not in str(summary.content)
+        assert "完整输出" not in str(summary.content)
+        detail = block.query_one(".detail", Static)
+        assert not detail.display
+        await pilot.click(block.query_one(".summary", Static))
+        assert detail.display
+        assert "隐藏参数.md" in Text.from_markup(str(detail.content)).plain
+        assert "完整输出 [literal] **内容**" in Text.from_markup(str(detail.content)).plain
+        await pilot.click(block.query_one(".summary", Static))
+        assert not detail.display
+
+
+# 功能：并发 Run 使用相同工具调用编号时分别更新，运行取消后工具不再显示执行中
+# 设计：交错两个 Run 的同编号工具事件，先完成一个再取消另一个，验证界面状态与运行归属
+def test_tool_results_and_cancellation_are_scoped_to_run() -> None:
+    app = KamaTuiApp("127.0.0.1", 9999)
+    blocks: list[Widget] = []
+    app._append = blocks.append
+    for run_id in ("r1", "r2"):
+        app._handle_event({
+            "type": "tool.call_started", "run_id": run_id,
+            "tool_use_id": "same", "tool_name": "bash", "params": {},
+        })
+    app._handle_event({
+        "type": "tool.call_finished", "run_id": "r1", "tool_use_id": "same",
+        "output": "只属于 r1", "elapsed_ms": 3,
+    })
+    first, second = blocks
+    assert isinstance(first, ToolCallBlock) and isinstance(second, ToolCallBlock)
+    assert first._output == "只属于 r1"
+    assert not second._finished
+    app._handle_event({"type": "run.finished", "run_id": "r2", "reason": "cancelled"})
+    assert second._finished and second._is_error
+    assert second._output == "cancelled"
+    assert not app._pending_tool_blocks

@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import sys
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -36,7 +35,7 @@ async def test_bash_nonzero_exit_is_error() -> None:
 @pytest.mark.asyncio
 async def test_bash_timeout() -> None:
     result = await BashTool().invoke({
-        "command": f'"{sys.executable}" -c "import time; time.sleep(5)"', "timeout": 1,
+        "command": f'"{Path(sys.executable).as_posix()}" -c "import time; time.sleep(5)"', "timeout": 1,
     })
     assert result.is_error
     assert result.error_type == "timeout"
@@ -47,19 +46,19 @@ async def test_bash_timeout() -> None:
 async def test_bash_cancellation_reaps_process(monkeypatch: pytest.MonkeyPatch) -> None:
     started = asyncio.Event()
     process: asyncio.subprocess.Process | None = None
-    original = asyncio.create_subprocess_shell
+    tool = BashTool()
+    original = tool._start_process
 
     # 保存实际创建的进程，避免依赖额外的操作系统进程查询命令
-    async def capture(command: str, **kwargs: Any) -> asyncio.subprocess.Process:
+    async def capture(command: str) -> asyncio.subprocess.Process:
         nonlocal process
-        process = await original(command, **kwargs)
+        process = await original(command)
         started.set()
         return process
 
-    monkeypatch.setattr(asyncio, "create_subprocess_shell", capture)
-    tool = BashTool()
+    monkeypatch.setattr(tool, "_start_process", capture)
     task = asyncio.create_task(tool.invoke({
-        "command": f'"{sys.executable}" -c "import time; time.sleep(5)"',
+        "command": f'"{Path(sys.executable).as_posix()}" -c "import time; time.sleep(5)"',
     }))
     try:
         await asyncio.wait_for(started.wait(), 3)
@@ -82,6 +81,38 @@ async def test_bash_stderr_merged() -> None:
     result = await BashTool().invoke({"command": "echo err >&2"})
     assert not result.is_error
     assert "err" in result.content
+
+
+# 功能：bash 工具确实支持 Bash 语法、管道、head 和中文输出
+# 设计：使用 cmd 不支持的 ANSI-C 引号及管道命令，复现 README 中 Windows 找不到 head 的问题
+async def test_bash_supports_posix_pipeline_and_utf8() -> None:
+    result = await BashTool().invoke({"command": "printf '%s\\n' $'中文' 'second' | head -n 1"})
+    assert not result.is_error, result.content
+    assert result.content.strip() == "中文"
+
+
+# 功能：命令工具中的 Python 与 Core 使用同一个项目虚拟环境
+# 设计：从实际命令输出读取解释器路径，检查 Git Bash 环境调整没有切换到全局 Python
+async def test_bash_preserves_python_environment() -> None:
+    result = await BashTool().invoke({
+        "command": "python -c 'import sys; print(sys.executable)'",
+    })
+    assert not result.is_error, result.content
+    assert Path(result.content.strip()).resolve() == Path(sys.executable).resolve()
+
+
+# 功能：多字节 UTF-8 输出按字节上限截断，避免中文输出超出工具声明的大小
+# 设计：将上限缩小并通过真实 Python 子进程输出中文，检查截断标记前的实际 UTF-8 字节数
+async def test_bash_output_limit_counts_utf8_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
+    from kama_claude.core.tools.builtin import bash
+
+    monkeypatch.setattr(bash, "_MAX_OUTPUT_BYTES", 1023)
+    result = await BashTool().invoke({
+        "command": "python -c \"import sys; sys.stdout.write('\\u4e2d' * 1000)\"",
+    })
+    assert not result.is_error, result.content
+    assert result.content.endswith("\n[truncated]")
+    assert len(result.content.removesuffix("\n[truncated]").encode("utf-8")) == 1023
 
 
 # ── write_file ────────────────────────────────────────────────────────────────

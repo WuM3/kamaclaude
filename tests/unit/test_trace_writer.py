@@ -102,3 +102,20 @@ async def test_append_mode_on_restart(tmp_path: Path) -> None:
     await writer2.stop()
 
     assert len(path.read_text(encoding="utf-8").splitlines()) == 2
+
+
+# 功能：Trace 保存 emit 时的完整快照，后续追加消息或修改嵌套数据不会改变已记录请求
+# 设计：在后台写入任务获准执行之前修改原始 payload，覆盖异步队列持有可变引用的风险
+async def test_emit_snapshots_mutable_payload(tmp_path: Path) -> None:
+    path = tmp_path / "trace.jsonl"
+    writer = TraceWriter(path)
+    await writer.start()
+    record = _record()
+    record.data = {"messages": [{"role": "user", "content": "原始目标"}]}
+    writer.emit(record)
+    record.data["messages"][0]["content"] = "后来改过的目标"
+    record.data["messages"].append({"role": "assistant", "content": "后续回复"})
+    await writer.stop()
+
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved["data"]["messages"] == [{"role": "user", "content": "原始目标"}]

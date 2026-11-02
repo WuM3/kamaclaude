@@ -25,7 +25,7 @@ from kama_claude.core.ipc.client import SocketClient
 from kama_claude.core.ipc.replay import EventReplay
 from kama_claude.core.ipc.server import SocketServer
 from kama_claude.core.llm.types import LlmResponse
-from kama_claude.tui.app import KamaTuiApp
+from kama_claude.tui.app import KamaTuiApp, LLMStreamBlock
 
 
 # 构造可以捕获完整通知帧的连接替身
@@ -248,6 +248,9 @@ async def test_tui_reconnect_resumes_after_last_sequence() -> None:
                 if app._last_sequences.get("r1") == 3:
                     break
             assert app._last_sequences.get("r1") == 3
+            streams = list(app.query(LLMStreamBlock))
+            assert len(streams) == 1
+            assert streams[0]._text == "texttexttext"
         assert requests[1]["params"]["replay_from_run"] == "r1"
         assert requests[1]["params"]["after_seq"] == 2
         assert delivered == [1, 2, 3]

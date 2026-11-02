@@ -4,6 +4,7 @@ import asyncio
 import json
 from typing import Any
 
+from rich.markdown import Markdown
 from rich.markup import escape
 from textual.app import App, ComposeResult
 from textual.binding import Binding
@@ -33,11 +34,18 @@ class LLMStreamBlock(Static):
     def __init__(self) -> None:
         super().__init__("", markup=False)
         self._text = ""
+        self._finished = False
 
     # 追加一个 token 并刷新显示
     def append_token(self, token: str) -> None:
         self._text += token
         self.update(self._text)
+
+    # 回复完成后统一解析 Markdown，多次结束事件不会重复渲染
+    def finish(self) -> None:
+        if not self._finished:
+            self._finished = True
+            self.update(Markdown(self._text))
 
 
 class ToolCallBlock(Widget):
@@ -66,18 +74,16 @@ class ToolCallBlock(Widget):
 
     # 生成摘要行文本
     def _summary(self) -> str:
-        params_pre = escape(_preview(self._params_full, 60))
-        icon = "[bold yellow]✎[/bold yellow]"
-        line = f"  {icon} [bold]{escape(self._tool_name)}[/bold]  [dim]{params_pre}[/dim]"
+        name = escape(self._tool_name)
         if self._finished:
-            out_pre = escape(_preview(self._output, 50))
-            color = "red" if self._is_error else "dim"
-            hint = "  [dim]▸ click to expand[/dim]" if len(self._output) > 50 else ""
-            line += (
-                f"\n  [dim]↳[/dim] [{color}]{out_pre}[/{color}]"
-                f"  [dim]{self._elapsed_ms}ms[/dim]{hint}"
+            color, icon, status = (
+                ("red", "✗", "failed") if self._is_error else ("green", "✓", "done")
             )
-        return line
+            return (
+                f"  [{color}]{icon}[/{color}] [bold]{name}[/bold]  "
+                f"[{color}]{status}[/{color}]  [dim]{self._elapsed_ms}ms  ▸ click to expand[/dim]"
+            )
+        return f"  [yellow]✎[/yellow] [bold]{name}[/bold]  [yellow]running[/yellow]"
 
     # 工具调用完成时更新结果并刷新摘要（widget 未挂载时跳过 DOM 更新）
     def set_result(self, output: str, elapsed_ms: int, *, is_error: bool = False) -> None:
@@ -141,7 +147,8 @@ class KamaTuiApp(App[None]):
         self._client: SocketClient | None = None
         self._current_llm: LLMStreamBlock | None = None
         self._current_llm_run: str | None = None
-        self._pending_tool_blocks: dict[str, ToolCallBlock] = {}
+        self._llm_streams: dict[str, LLMStreamBlock] = {}
+        self._pending_tool_blocks: dict[tuple[str, str], ToolCallBlock] = {}
         self._last_sequences: dict[str, int] = {}
         self._last_run_id = replay_run_id
 
@@ -181,10 +188,14 @@ class KamaTuiApp(App[None]):
         log_view.mount(widget)
         log_view.scroll_end(animate=False)
 
-    # 结束当前 LLM 流式块（下一个 token 将开启新块）
-    def _break_llm(self) -> None:
-        self._current_llm = None
-        self._current_llm_run = None
+    # 仅结束指定 Run 的流式块，其他运行和断线续传可以继续原地累积
+    def _break_llm(self, run_id: str) -> None:
+        block = self._llm_streams.pop(run_id, None)
+        if block is not None:
+            block.finish()
+        if self._current_llm_run == run_id:
+            self._current_llm = None
+            self._current_llm_run = None
 
     # 管理 SocketClient 生命周期：连接、订阅事件、断线重连
     async def _socket_loop(self) -> None:
@@ -240,7 +251,6 @@ class KamaTuiApp(App[None]):
                     loop_task.cancel()
                 await asyncio.gather(loop_task, return_exceptions=True)
                 self._client = None
-                self._break_llm()
                 await client.close()
 
             header.update("[bold]KamaClaude[/bold]  [dim]disconnected — retrying...[/dim]")
@@ -249,18 +259,25 @@ class KamaTuiApp(App[None]):
     # 根据事件 type 路由到对应渲染逻辑
     def _handle_event(self, event: dict[str, Any]) -> None:
         t = event.get("type", "")
+        run_id = str(event.get("run_id", ""))
 
         if t == "llm.token":
             token = event.get("token", "")
-            if self._current_llm is None or self._current_llm_run != event.get("run_id"):
-                llm_block = LLMStreamBlock()
-                self._append(llm_block)
-                self._current_llm = llm_block
-                self._current_llm_run = event.get("run_id")
-            self._current_llm.append_token(token)
+            block = self._llm_streams.get(run_id)
+            if block is None:
+                block = LLMStreamBlock()
+                self._llm_streams[run_id] = block
+                self._append(block)
+            self._current_llm = block
+            self._current_llm_run = run_id
+            block.append_token(token)
             return
 
-        self._break_llm()
+        if t in {
+            "run.started", "step.started", "tool.call_started", "tool.call_finished",
+            "tool.call_failed", "llm.usage", "step.finished", "run.finished",
+        }:
+            self._break_llm(run_id)
 
         if t == "run.started":
             run_id = escape(str(event.get("run_id", "")))
@@ -283,29 +300,39 @@ class KamaTuiApp(App[None]):
             tool_name = str(event.get("tool_name", ""))
             params = event.get("params") or {}
             tc_block = ToolCallBlock(tool_name, params)
-            self._pending_tool_blocks[tool_use_id] = tc_block
+            self._pending_tool_blocks[(run_id, tool_use_id)] = tc_block
             self._append(tc_block)
 
         elif t == "tool.call_finished":
             tool_use_id = str(event.get("tool_use_id", ""))
             elapsed_ms = int(event.get("elapsed_ms") or 0)
             output = str(event.get("output") or "")
-            if tool_use_id in self._pending_tool_blocks:
-                tc_done = self._pending_tool_blocks.pop(tool_use_id)
+            key = (run_id, tool_use_id)
+            if key in self._pending_tool_blocks:
+                tc_done = self._pending_tool_blocks.pop(key)
                 tc_done.set_result(output, elapsed_ms)
 
         elif t == "tool.call_failed":
             tool_use_id = str(event.get("tool_use_id", ""))
             elapsed_ms = int(event.get("elapsed_ms") or 0)
             error_msg = str(event.get("error_message") or "")
-            if tool_use_id in self._pending_tool_blocks:
-                tc_done = self._pending_tool_blocks.pop(tool_use_id)
+            key = (run_id, tool_use_id)
+            if key in self._pending_tool_blocks:
+                tc_done = self._pending_tool_blocks.pop(key)
                 tc_done.set_result(error_msg, elapsed_ms, is_error=True)
 
         elif t == "run.finished":
             status = event.get("status", "")
             steps = event.get("steps", 0)
             reason = escape(str(event.get("reason") or ""))
+            for key in list(self._pending_tool_blocks):
+                if key[0] == run_id:
+                    pending = self._pending_tool_blocks.pop(key)
+                    pending.set_result(
+                        str(event.get("reason") or "Run finished before the tool returned"),
+                        0,
+                        is_error=True,
+                    )
             if status == "success":
                 self._append(Static(
                     f"[bold green]✓ completed[/bold green]  [dim]{steps} steps[/dim]",
