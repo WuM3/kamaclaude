@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -142,3 +143,89 @@ def test_dependency_cascade_keeps_pending_and_remaining_dependencies(tmp_path: P
     assert reloaded.get(2).blocked_by == []
     assert reloaded.get(3).blocked_by == [2]
     assert reloaded.get(2).status == reloaded.get(3).status == "pending"
+
+
+@pytest.mark.parametrize("dependencies, message", [([99], "not found"), ([1], "itself")])
+def test_update_rejects_invalid_dependencies_without_changing_file(
+    tmp_path: Path, dependencies: list[int], message: str,
+) -> None:
+    manager = TaskManager(tmp_path)
+    manager.create("任务一")
+    before = (tmp_path / "task_1.json").read_bytes()
+    with pytest.raises(ValueError, match=message):
+        manager.update(1, add_blocked_by=dependencies)
+    assert (tmp_path / "task_1.json").read_bytes() == before
+
+
+def test_dependency_cycle_is_rejected_before_writing(tmp_path: Path) -> None:
+    manager = TaskManager(tmp_path)
+    manager.create("分析")
+    manager.create("实现", blocked_by=[1])
+    manager.create("验证", blocked_by=[2])
+    with pytest.raises(ValueError, match="circular dependency"):
+        manager.update(1, add_blocked_by=[3])
+    assert manager.get(1).blocked_by == []
+    assert manager.get(3).blocked_by == [2]
+
+
+@pytest.mark.parametrize("status", ["in_progress", "completed"])
+def test_blocked_task_cannot_start_or_complete(tmp_path: Path, status: str) -> None:
+    manager = TaskManager(tmp_path)
+    manager.create("读文件")
+    manager.create("写报告", blocked_by=[1])
+    assert not manager.can_start(2)
+    with pytest.raises(ValueError, match="blocked by"):
+        manager.update(2, status=status)  # type: ignore[arg-type]
+    assert manager.get(2).status == "pending"
+    manager.update(1, status="completed")
+    assert manager.can_start(2)
+    assert manager.get(2).status == "pending"
+    manager.update(2, status="in_progress")
+    assert not manager.can_start(2)
+
+
+def test_completed_dependencies_do_not_block_new_work(tmp_path: Path) -> None:
+    manager = TaskManager(tmp_path)
+    manager.create("已完成")
+    manager.update(1, status="completed")
+    assert manager.create("后续", blocked_by=[1, 1]).blocked_by == []
+    assert manager.update(2, add_blocked_by=[1], status="in_progress").blocked_by == []
+
+
+def test_shared_manager_serializes_concurrent_creates(tmp_path: Path) -> None:
+    manager = TaskManager(tmp_path)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        tasks = list(pool.map(lambda n: manager.create(f"任务 {n}"), range(24)))
+    assert sorted(task.id for task in tasks) == list(range(1, 25))
+    assert len(manager.list_all()) == 24
+    assert TaskManager(tmp_path).create("重新打开目录").id == 25
+
+
+def test_failed_file_replace_preserves_existing_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = TaskManager(tmp_path)
+    manager.create("保留原文件")
+    before = (tmp_path / "task_1.json").read_bytes()
+
+    def fail_replace(self: Path, target: Path) -> Path:
+        raise OSError("simulated disk failure")
+
+    monkeypatch.setattr(Path, "replace", fail_replace)
+    with pytest.raises(OSError, match="disk failure"):
+        manager.update(1, status="completed")
+    assert (tmp_path / "task_1.json").read_bytes() == before
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_invalid_task_file_is_preserved_and_reported(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    manager = TaskManager(tmp_path)
+    manager.create("正常任务")
+    broken = tmp_path / "task_2.json"
+    broken.write_text("{broken", encoding="utf-8")
+    (tmp_path / "task_notes.json").write_text("notes", encoding="utf-8")
+    assert [task.id for task in manager.list_all()] == [1]
+    assert broken.read_text(encoding="utf-8") == "{broken"
+    assert "task_2.json" in caplog.text

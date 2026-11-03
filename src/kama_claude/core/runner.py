@@ -65,11 +65,15 @@ class AgentRunner:
 
     # 注册八种内置工具；同一次运行的任务工具共享 TaskManager
     def _build_registry(self, task_manager: TaskManager) -> ToolRegistry:
+        # 这里发生在 Loop 开始之前：先创建工具对象，再登记“工具名 -> 对象”。
+        # task_manager 来自下面 run() 创建的本次运行目录，四个任务工具共享它。
         registry = ToolRegistry()
         registry.register(ReadFileTool())
         registry.register(BashTool())
         registry.register(WriteFileTool())
         registry.register(ListDirTool())
+        # TaskCreateTool(task_manager) 会执行它的 __init__，把管理器存入 self._manager。
+        # register 只保存这个工具对象；此时还没有执行它的 invoke()、没有创建任务卡。
         registry.register(TaskCreateTool(task_manager))
         registry.register(TaskUpdateTool(task_manager))
         registry.register(TaskListTool(task_manager))
@@ -112,10 +116,15 @@ class AgentRunner:
                         self._trace,
                         include_payload=self._config.trace.include_llm_payload,
                     )
+                # TaskManager(run_path / ".tasks")创建本次 Run 的任务管理器，再传给 _build_registry 中的任务工具。
+                # 例如 run_path=runs/r1，则任务卡由它保存到 runs/r1/.tasks/。
+                # 接着把登记好工具的 registry 交给 Loop，后面才能按名字取回工具对象。
                 registry = self._build_registry(TaskManager(run_path / ".tasks"))
                 loop = AgentLoop(provider, registry, bus)
+                # 把注册表交给 AgentLoop，后续每轮按工具名称取出已有对象调用。
 
                 await loop.run(context)
+
             except asyncio.CancelledError:
                 cancelled = True
                 if not context.is_done():

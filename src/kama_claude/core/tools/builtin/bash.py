@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import locale
 import os
 import shutil
 import signal
@@ -12,6 +13,13 @@ from kama_claude.core.tools.base import BaseTool, ToolResult
 
 _MAX_OUTPUT_BYTES = 64 * 1024  # 64 KB
 _DEFAULT_TIMEOUT = 60
+
+
+def _decode_output(raw: bytes) -> str:
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode(locale.getencoding(), errors="replace")
 
 
 class BashTool(BaseTool):
@@ -126,8 +134,10 @@ class BashTool(BaseTool):
         except Exception as exc:
             return ToolResult(content=str(exc), is_error=True, error_type="runtime_error")
 
-        output = stdout_bytes[:_MAX_OUTPUT_BYTES].decode("utf-8", errors="replace")
-        truncated = len(stdout_bytes) > _MAX_OUTPUT_BYTES
+        # 先确定原始编码，再按 UTF-8 字节数限制展示文本，避免从中文字符中间切断
+        utf8 = _decode_output(stdout_bytes).encode("utf-8")
+        output = utf8[:_MAX_OUTPUT_BYTES].decode("utf-8", errors="ignore")
+        truncated = len(utf8) > _MAX_OUTPUT_BYTES
         if truncated:
             output += "\n[truncated]"
 

@@ -34,31 +34,31 @@ def cmd_trace(
         print(f"trace file not found: {trace_path}", file=sys.stderr)
         sys.exit(1)
 
-    with open(trace_path, encoding="utf-8") as f:
-        for line in f:
+    with open(trace_path, "rb") as f:
+        while True:
+            position = f.tell()
+            line = f.readline()
+            if not line:
+                if not follow:
+                    break
+                time.sleep(0.05)
+                continue
+            if follow and not line.endswith(b"\n"):
+                # 写入器可能刚写到半行；保留同一读取位置，等下一次把这一行读完整。
+                f.seek(position)
+                time.sleep(0.05)
+                continue
+            try:
+                text = line.decode("utf-8").strip()
+            except UnicodeDecodeError:
+                continue
             _process_line(
-                line.strip(),
+                text,
                 run_id=run_id,
                 layer=layer,
                 direction=direction,
                 raw=raw,
             )
-
-    if follow:
-        with open(trace_path, encoding="utf-8") as f:
-            f.seek(0, 2)
-            while True:
-                line = f.readline()
-                if line:
-                    _process_line(
-                        line.strip(),
-                        run_id=run_id,
-                        layer=layer,
-                        direction=direction,
-                        raw=raw,
-                    )
-                else:
-                    time.sleep(0.05)
 
 
 # 解析单行并根据过滤条件决定是否输出
@@ -148,6 +148,12 @@ def _summarize(record: TraceRecord) -> str:
             f"stop={data.get('stop_reason')}  "
             f"latency={data.get('latency_ms')}ms  "
             f"out_tokens={usage.get('output_tokens', '?')}"
+        )
+
+    if kind in ("api_error", "api_cancelled"):
+        return (
+            f"{data.get('error_type')}: {data.get('error_message', '')}  "
+            f"latency={data.get('latency_ms')}ms"
         )
 
     return str(data)[:60]

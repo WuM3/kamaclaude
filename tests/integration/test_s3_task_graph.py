@@ -135,3 +135,26 @@ async def test_task_dependency_error_returns_to_model(
     assert any(event["type"] == "tool.call_failed" for event in events)
     assert events[-1]["type"] == "run.finished"
     assert events[-1]["status"] == "success"
+
+
+async def test_blocked_status_error_returns_to_model_and_can_be_corrected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    provider = PlannedProvider([
+        ToolCallBlock("a", "task_create", {"subject": "准备数据"}),
+        ToolCallBlock("b", "task_create", {"subject": "写报告", "blocked_by": [1]}),
+        ToolCallBlock("blocked", "task_update", {"task_id": 2, "status": "in_progress"}),
+        ToolCallBlock("ready", "task_update", {"task_id": 1, "status": "completed"}),
+        ToolCallBlock("retry", "task_update", {"task_id": 2, "status": "in_progress"}),
+        ToolCallBlock("done", "task_update", {"task_id": 2, "status": "completed"}),
+    ], allow_errors=True)
+    result = await AgentRunner(
+        KamaConfig(), provider=provider, runs_dir=tmp_path / "runs",
+    ).run("先准备数据，再写报告", run_id="repaired-plan")
+    assert result.status == "success"
+    assert provider.results[2]["is_error"] is True
+    assert "blocked by" in provider.results[2]["content"]
+    assert not provider.results[4].get("is_error")
+    task = json.loads((tmp_path / "runs/repaired-plan/.tasks/task_2.json").read_text(encoding="utf-8"))
+    assert task["status"] == "completed"

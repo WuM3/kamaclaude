@@ -1,3 +1,5 @@
+import asyncio
+import json
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -154,3 +156,29 @@ async def test_step_forwarded_to_inner_provider(tmp_path: Path) -> None:
     inner.chat.assert_called_once()
     _, kwargs = inner.chat.call_args
     assert kwargs["step"] == 7
+
+
+@pytest.mark.parametrize(
+    "failure, kind",
+    [(RuntimeError("simulated model failure"), "api_error"),
+     (asyncio.CancelledError(), "api_cancelled")],
+)
+async def test_failed_model_call_is_recorded_and_reraised(
+    tmp_path: Path, failure: BaseException, kind: str,
+) -> None:
+    writer = await _make_writer(tmp_path)
+    inner = AsyncMock()
+    inner.chat.side_effect = failure
+    provider = TracingProvider(inner, writer)
+    try:
+        with pytest.raises(type(failure)):
+            await provider.chat([], [], EventBus(), "failed-run", step=3)
+    finally:
+        await writer.stop()
+
+    records = [json.loads(line) for line in (tmp_path / "trace.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [record["kind"] for record in records] == ["api_call", kind]
+    assert records[-1]["run_id"] == "failed-run"
+    assert records[-1]["step"] == 3
+    assert records[-1]["data"]["error_type"] == type(failure).__name__
+    assert records[-1]["data"]["latency_ms"] >= 0

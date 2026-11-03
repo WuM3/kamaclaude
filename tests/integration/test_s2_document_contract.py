@@ -59,13 +59,18 @@ async def test_replay_joins_live_without_gap_or_duplicates(
             original = broadcaster.send_replay
 
             # 在第一条历史事件入队后发布新事件，固定制造回放中的实时写入
-            async def send(connection: asyncio.StreamWriter, event: dict[str, Any]) -> None:
-                await original(connection, event)
+            async def send(
+                connection: asyncio.StreamWriter, event: dict[str, Any],
+                *, sub_id: str | None = None,
+            ) -> None:
+                await original(connection, event, sub_id=sub_id)
                 if interleave == "during_replay" and event["seq"] == 1:
                     await bus.publish(third)
 
             monkeypatch.setattr(broadcaster, "send_replay", send)
-            _, high = await EventReplay(path).send(writer, broadcaster, ["*"])
+            _, high = await EventReplay(path).send(
+                writer, broadcaster, ["*"], subscription_id=sub,
+            )
             broadcaster.activate(sub, "r1", high)
             await broadcaster.flush(writer)
         frames = [json.loads(call.args[0]) for call in writer.write.call_args_list]

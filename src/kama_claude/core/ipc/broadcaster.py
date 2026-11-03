@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 @dataclass
 class _Sender:
     writer: asyncio.StreamWriter
-    queue: asyncio.Queue[tuple[bytes, dict[str, Any]]]
+    queue: asyncio.Queue[tuple[bytes, dict[str, Any], str | None]]
     task: asyncio.Task[None] | None = None
 
 
@@ -77,18 +77,11 @@ class IpcEventBroadcaster:
     async def _send_loop(self, sender: _Sender) -> None:
         try:
             while True:
-                payload, event = await sender.queue.get()
+                payload, event, sub_id = await sender.queue.get()
                 try:
                     sender.writer.write(payload)
                     await asyncio.wait_for(sender.writer.drain(), self._drain_timeout)
                     if self._trace is not None:
-                        sub_id = next(
-                            (
-                                sub.sub_id for sub in self._subscriptions
-                                if sub.writer is sender.writer
-                            ),
-                            None,
-                        )
                         self._trace.emit(
                             TraceRecord(
                                 ts=datetime.now(UTC).isoformat(),
@@ -99,7 +92,11 @@ class IpcEventBroadcaster:
                                 client_id=str(
                                     sender.writer.get_extra_info("peername", "<unknown>")
                                 ),
-                                data={"sub_id": sub_id, "event_type": event.get("type")},
+                                data={
+                                    "sub_id": sub_id,
+                                    "event_type": event.get("type"),
+                                    "seq": event.get("seq"),
+                                },
                             )
                         )
                 finally:
@@ -120,23 +117,29 @@ class IpcEventBroadcaster:
         return envelope.model_dump_json().encode() + b"\n"
 
     # 实时发布只入队；队列满时断开慢客户端，保留其他订阅者的完整事件
-    def _enqueue(self, writer: asyncio.StreamWriter, event: dict[str, Any]) -> None:
+    def _enqueue(
+        self, writer: asyncio.StreamWriter, event: dict[str, Any], *, sub_id: str | None = None,
+    ) -> None:
         sender = self._senders.get(writer)
         if sender is None:
             return
         try:
-            sender.queue.put_nowait((self._encode(event), event))
+            sender.queue.put_nowait((self._encode(event), event, sub_id))
         except asyncio.QueueFull:
             logger.warning("IPC client queue is full; disconnecting slow client")
             self.unsubscribe(writer)
             writer.close()
 
     # 回放采用有界等待施加背压，不能无限占用内存
-    async def send_replay(self, writer: asyncio.StreamWriter, event: dict[str, Any]) -> None:
+    async def send_replay(
+        self, writer: asyncio.StreamWriter, event: dict[str, Any], *, sub_id: str | None = None,
+    ) -> None:
         sender = self._senders.get(writer)
         if sender is None:
             raise ConnectionError("replay client disconnected")
-        await asyncio.wait_for(sender.queue.put((self._encode(event), event)), self._drain_timeout)
+        await asyncio.wait_for(
+            sender.queue.put((self._encode(event), event, sub_id)), self._drain_timeout,
+        )
 
     # 回放结束后按高水位过滤重复实时事件，再恢复实时推送
     def activate(self, sub_id: str, run_id: str, high_watermark: int) -> None:
@@ -148,7 +151,7 @@ class IpcEventBroadcaster:
             for event in pending:
                 if event.get("run_id") == run_id and event.get("seq", 0) <= high_watermark:
                     continue
-                self._enqueue(sub.writer, event)
+                self._enqueue(sub.writer, event, sub_id=sub.sub_id)
             return
 
     # 将事件送入所有匹配订阅的发送队列，暂停中的订阅先缓冲
@@ -166,7 +169,7 @@ class IpcEventBroadcaster:
                 else:
                     sub.pending.append(data)
             else:
-                self._enqueue(sub.writer, data)
+                self._enqueue(sub.writer, data, sub_id=sub.sub_id)
 
     # 等待已排队事件写出，供回放收尾、测试与服务关闭使用
     async def flush(self, writer: asyncio.StreamWriter | None = None) -> None:

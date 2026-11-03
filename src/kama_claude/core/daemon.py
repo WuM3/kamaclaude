@@ -105,6 +105,7 @@ class CoreApp:
                 layer="event",
                 kind="event",
                 run_id=data.get("run_id"),
+                step=data.get("step"),
                 data=data,
             )
         )
@@ -131,6 +132,7 @@ class CoreApp:
                     cmd.topics,
                     after_seq=cmd.after_seq,
                     scope=cmd.scope,
+                    subscription_id=sub_id,
                 )
                 self._broadcaster.activate(sub_id, cmd.replay_from_run, high_watermark)
             except BaseException:

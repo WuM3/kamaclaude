@@ -217,13 +217,17 @@ class SocketServer:
         writer.write(msg.model_dump_json().encode() + b"\n")
         await writer.drain()
         if self._trace is not None:
+            data = msg.model_dump()
+            result = data.get("result")
+            run_id = result.get("run_id") if isinstance(result, dict) else None
             self._trace.emit(
                 TraceRecord(
                     ts=datetime.now(UTC).isoformat(),
                     direction="CORE→CLIENT",
                     layer="ipc",
                     kind="error" if isinstance(msg, JsonRpcError) else "response",
+                    run_id=run_id if isinstance(run_id, str) else None,
                     client_id=str(writer.get_extra_info("peername", "<unknown>")),
-                    data=msg.model_dump(),
+                    data=data,
                 )
             )

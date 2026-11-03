@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import time
 from datetime import UTC, datetime
@@ -61,7 +62,26 @@ class TracingProvider:
         )
 
         t0 = time.monotonic()
-        result = await self._inner.chat(messages, tool_schemas, bus, run_id, step=step)
+        try:
+            result = await self._inner.chat(messages, tool_schemas, bus, run_id, step=step)
+        except (Exception, asyncio.CancelledError) as exc:
+            kind = "api_cancelled" if isinstance(exc, asyncio.CancelledError) else "api_error"
+            self._trace.emit(
+                TraceRecord(
+                    ts=_now(),
+                    direction="LLM→CORE",
+                    layer="llm",
+                    kind=kind,
+                    run_id=run_id,
+                    step=step,
+                    data={
+                        "error_type": type(exc).__name__,
+                        "error_message": str(exc),
+                        "latency_ms": int((time.monotonic() - t0) * 1000),
+                    },
+                )
+            )
+            raise
         latency_ms = int((time.monotonic() - t0) * 1000)
 
         resp_data: dict[str, Any]

@@ -1,5 +1,7 @@
+import asyncio
 import json
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -119,3 +121,64 @@ async def test_emit_snapshots_mutable_payload(tmp_path: Path) -> None:
 
     saved = json.loads(path.read_text(encoding="utf-8"))
     assert saved["data"]["messages"] == [{"role": "user", "content": "原始目标"}]
+
+
+async def test_write_failure_does_not_hang_shutdown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    writer = TraceWriter(tmp_path / "trace.jsonl")
+    await writer.start()
+    failing_file = MagicMock(wraps=writer._file)
+    failing_file.write.side_effect = OSError("simulated disk full")
+    monkeypatch.setattr(writer, "_file", failing_file)
+    for _ in range(3):
+        writer.emit(_record())
+
+    await asyncio.wait_for(writer.stop(), timeout=1)
+    assert isinstance(writer.error, OSError)
+    assert "Trace write failed" in caplog.text
+    writer.emit(_record())
+    assert writer._queue.empty()
+    assert failing_file.close.call_count == 1
+
+
+async def test_invalid_trace_path_fails_during_start(tmp_path: Path) -> None:
+    writer = TraceWriter(tmp_path)  # 路径是目录，不能当作文件打开
+    with pytest.raises(OSError):
+        await writer.start()
+    assert writer.error is not None
+    await asyncio.wait_for(writer.stop(), timeout=1)
+
+
+async def test_emit_after_stop_is_ignored(tmp_path: Path) -> None:
+    writer = TraceWriter(tmp_path / "trace.jsonl")
+    await writer.start()
+    writer.emit(_record())
+    await writer.stop()
+    writer.emit(_record())
+    await asyncio.wait_for(writer.stop(), timeout=1)
+    assert len((tmp_path / "trace.jsonl").read_text(encoding="utf-8").splitlines()) == 1
+
+
+async def test_stop_without_records_closes_open_file(tmp_path: Path) -> None:
+    writer = TraceWriter(tmp_path / "trace.jsonl")
+    await writer.start()
+    stream = writer._file
+    await asyncio.wait_for(writer.stop(), timeout=1)
+    assert stream is not None and stream.closed
+    assert writer.error is None
+
+
+async def test_unexpected_consumer_cancellation_does_not_hang_stop(tmp_path: Path) -> None:
+    writer = TraceWriter(tmp_path / "trace.jsonl")
+    await writer.start()
+    stream = writer._file
+    writer.emit(_record())
+    writer.emit(_record())
+    assert writer._task is not None
+    writer._task.cancel()
+    await asyncio.gather(writer._task, return_exceptions=True)
+    assert writer.error is not None
+    writer.emit(_record())
+    await asyncio.wait_for(writer.stop(), timeout=1)
+    assert stream is not None and stream.closed

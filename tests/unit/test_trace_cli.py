@@ -7,6 +7,7 @@ import pytest
 from typer.testing import CliRunner
 
 from kama_claude.cli import main as cli
+from kama_claude.cli.commands import trace as trace_command
 from kama_claude.core.config import KamaConfig, TraceConfig
 from kama_claude.core.trace.record import TraceRecord
 
@@ -42,3 +43,32 @@ def test_trace_filters_run_layer_and_direction(
 def test_trace_rejects_invalid_layer() -> None:
     result = CliRunner().invoke(cli.app, ["trace", "--layer", "unknown"])
     assert result.exit_code == 2
+
+
+def test_follow_waits_for_complete_appended_lines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    path = tmp_path / "trace.jsonl"
+    first = TraceRecord(ts="now", direction="CORE", layer="event", kind="event", data={})
+    second = first.model_copy(update={"run_id": "later-run", "data": {"text": "中文"}})
+    path.write_text(first.model_dump_json() + "\n", encoding="utf-8")
+    new_line = (second.model_dump_json() + "\n").encode("utf-8")
+    polls = 0
+
+    def append_in_parts(delay: float) -> None:
+        nonlocal polls
+        polls += 1
+        if polls > 2:
+            raise KeyboardInterrupt()
+        half = new_line.index("中文".encode()) + 1
+        with path.open("ab") as stream:
+            stream.write(new_line[:half] if polls == 1 else new_line[half:])
+
+    monkeypatch.setattr(trace_command.time, "sleep", append_in_parts)
+    with pytest.raises(KeyboardInterrupt):
+        trace_command.cmd_trace(
+            None, KamaConfig(trace=TraceConfig(file=str(path))), raw=True, follow=True,
+        )
+    saved = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [record["run_id"] for record in saved] == [None, "later-run"]
+    assert saved[-1]["data"]["text"] == "中文"

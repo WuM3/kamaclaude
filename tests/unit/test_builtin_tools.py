@@ -115,6 +115,29 @@ async def test_bash_output_limit_counts_utf8_bytes(monkeypatch: pytest.MonkeyPat
     assert len(result.content.removesuffix("\n[truncated]").encode("utf-8")) == 1023
 
 
+async def test_bash_decodes_native_windows_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    from kama_claude.core.tools.builtin import bash
+
+    monkeypatch.setattr(bash.locale, "getencoding", lambda: "cp936")
+    encoded = "中文输出".encode("cp936").hex()
+    result = await BashTool().invoke({
+        "command": f"python -c \"import sys; sys.stdout.buffer.write(bytes.fromhex('{encoded}'))\"",
+    })
+    assert not result.is_error, result.content
+    assert result.content == "中文输出"
+
+
+async def test_bash_truncation_keeps_complete_characters(monkeypatch: pytest.MonkeyPatch) -> None:
+    from kama_claude.core.tools.builtin import bash
+
+    monkeypatch.setattr(bash, "_MAX_OUTPUT_BYTES", 1024)
+    result = await BashTool().invoke({
+        "command": "python -c \"import sys; sys.stdout.write('\\u4e2d' * 1000)\"",
+    })
+    assert not result.is_error, result.content
+    assert result.content == "中" * 341 + "\n[truncated]"
+
+
 # ── write_file ────────────────────────────────────────────────────────────────
 
 # 功能：验证 write_file 写入文件后内容可以被读取，返回字节数

@@ -21,6 +21,7 @@ class EventReplay:
         *,
         after_seq: int = 0,
         scope: str = "global",
+        subscription_id: str | None = None,
     ) -> tuple[int, int]:
         if not self.path.exists():
             return 0, after_seq
@@ -48,7 +49,7 @@ class EventReplay:
                     continue
                 if not broadcaster._matches_scope(event.get("run_id"), scope):
                     continue
-                await broadcaster.send_replay(writer, event)
+                await broadcaster.send_replay(writer, event, sub_id=subscription_id)
                 count += 1
                 if count % 64 == 0:
                     await broadcaster.flush(writer)
