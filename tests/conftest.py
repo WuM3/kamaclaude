@@ -7,6 +7,7 @@ import subprocess
 import sys
 import time
 from collections.abc import AsyncGenerator
+from pathlib import Path
 
 import pytest
 
@@ -20,37 +21,43 @@ def free_port() -> int:
 
 
 @pytest.fixture
-async def running_daemon(free_port: int) -> AsyncGenerator[subprocess.Popen[bytes], None]:
+async def running_daemon(
+    free_port: int, tmp_path: Path,
+) -> AsyncGenerator[subprocess.Popen[bytes], None]:
     env = os.environ.copy()
     env["KAMA_PORT"] = str(free_port)
     env["KAMA_LOG_FILE"] = ""
     env["KAMA_LOG_LEVEL"] = "WARNING"
+    env["KAMA_TRACE_FILE"] = str(tmp_path / "trace.jsonl")
     # 常规 IPC 测试不使用用户密钥；真实 API 测试单独使用 integration 标记。
     env["ANTHROPIC_API_KEY"] = ""
     env["ANTHROPIC_AUTH_TOKEN"] = ""
 
     proc = subprocess.Popen([sys.executable, "-m", "kama_claude.core"], env=env)
 
-    deadline = time.monotonic() + 3.0
-    while time.monotonic() < deadline:
-        await asyncio.sleep(0.05)
-        try:
-            _reader, writer = await asyncio.open_connection("127.0.0.1", free_port)
-            writer.close()
-            await writer.wait_closed()
-            break
-        except (ConnectionRefusedError, OSError):
-            pass
-    else:
-        proc.terminate()
-        proc.wait()
-        pytest.fail("Daemon did not start within 3 seconds")
-
-    yield proc
-
-    proc.terminate()
     try:
-        proc.wait(timeout=2)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                pytest.fail(f"Daemon exited during startup (code={proc.returncode})")
+            try:
+                _reader, writer = await asyncio.wait_for(
+                    asyncio.open_connection("127.0.0.1", free_port), timeout=0.25,
+                )
+                writer.close()
+                await writer.wait_closed()
+                break
+            except (OSError, TimeoutError):
+                await asyncio.sleep(0.05)
+        else:
+            pytest.fail("Daemon did not start within 10 seconds")
+
+        yield proc
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()

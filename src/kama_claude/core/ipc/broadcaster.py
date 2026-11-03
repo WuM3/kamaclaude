@@ -5,11 +5,14 @@ import fnmatch
 import logging
 import uuid
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 from pydantic import BaseModel
 
 from kama_claude.core.ipc.protocol import EventPushEnvelope, EventPushParams
+from kama_claude.core.trace.record import TraceRecord
+from kama_claude.core.trace.writer import TraceWriter
 
 logger = logging.getLogger(__name__)
 
@@ -17,7 +20,7 @@ logger = logging.getLogger(__name__)
 @dataclass
 class _Sender:
     writer: asyncio.StreamWriter
-    queue: asyncio.Queue[bytes]
+    queue: asyncio.Queue[tuple[bytes, dict[str, Any], str | None]]
     task: asyncio.Task[None] | None = None
 
 
@@ -33,11 +36,17 @@ class _Subscription:
 
 class IpcEventBroadcaster:
     # 为每条连接维护有界队列，慢客户端不会阻塞事件发布或其他连接
-    def __init__(self, queue_size: int = 1024, drain_timeout: float = 5.0) -> None:
+    def __init__(
+        self,
+        queue_size: int = 1024,
+        drain_timeout: float = 5.0,
+        trace: TraceWriter | None = None,
+    ) -> None:
         self._subscriptions: list[_Subscription] = []
         self._senders: dict[asyncio.StreamWriter, _Sender] = {}
         self._queue_size = queue_size
         self._drain_timeout = drain_timeout
+        self._trace = trace
 
     # 注册订阅；回放期间暂存实时事件，避免历史读取和实时登记之间漏消息
     def subscribe(
@@ -68,10 +77,28 @@ class IpcEventBroadcaster:
     async def _send_loop(self, sender: _Sender) -> None:
         try:
             while True:
-                payload = await sender.queue.get()
+                payload, event, sub_id = await sender.queue.get()
                 try:
                     sender.writer.write(payload)
                     await asyncio.wait_for(sender.writer.drain(), self._drain_timeout)
+                    if self._trace is not None:
+                        self._trace.emit(
+                            TraceRecord(
+                                ts=datetime.now(UTC).isoformat(),
+                                direction="CORE→CLIENT",
+                                layer="ipc",
+                                kind="push",
+                                run_id=event.get("run_id"),
+                                client_id=str(
+                                    sender.writer.get_extra_info("peername", "<unknown>")
+                                ),
+                                data={
+                                    "sub_id": sub_id,
+                                    "event_type": event.get("type"),
+                                    "seq": event.get("seq"),
+                                },
+                            )
+                        )
                 finally:
                     sender.queue.task_done()
         except (OSError, TimeoutError):
@@ -90,23 +117,29 @@ class IpcEventBroadcaster:
         return envelope.model_dump_json().encode() + b"\n"
 
     # 实时发布只入队；队列满时断开慢客户端，保留其他订阅者的完整事件
-    def _enqueue(self, writer: asyncio.StreamWriter, event: dict[str, Any]) -> None:
+    def _enqueue(
+        self, writer: asyncio.StreamWriter, event: dict[str, Any], *, sub_id: str | None = None,
+    ) -> None:
         sender = self._senders.get(writer)
         if sender is None:
             return
         try:
-            sender.queue.put_nowait(self._encode(event))
+            sender.queue.put_nowait((self._encode(event), event, sub_id))
         except asyncio.QueueFull:
             logger.warning("IPC client queue is full; disconnecting slow client")
             self.unsubscribe(writer)
             writer.close()
 
     # 回放采用有界等待施加背压，不能无限占用内存
-    async def send_replay(self, writer: asyncio.StreamWriter, event: dict[str, Any]) -> None:
+    async def send_replay(
+        self, writer: asyncio.StreamWriter, event: dict[str, Any], *, sub_id: str | None = None,
+    ) -> None:
         sender = self._senders.get(writer)
         if sender is None:
             raise ConnectionError("replay client disconnected")
-        await asyncio.wait_for(sender.queue.put(self._encode(event)), self._drain_timeout)
+        await asyncio.wait_for(
+            sender.queue.put((self._encode(event), event, sub_id)), self._drain_timeout,
+        )
 
     # 回放结束后按高水位过滤重复实时事件，再恢复实时推送
     def activate(self, sub_id: str, run_id: str, high_watermark: int) -> None:
@@ -118,7 +151,7 @@ class IpcEventBroadcaster:
             for event in pending:
                 if event.get("run_id") == run_id and event.get("seq", 0) <= high_watermark:
                     continue
-                self._enqueue(sub.writer, event)
+                self._enqueue(sub.writer, event, sub_id=sub.sub_id)
             return
 
     # 将事件送入所有匹配订阅的发送队列，暂停中的订阅先缓冲
@@ -136,7 +169,7 @@ class IpcEventBroadcaster:
                 else:
                     sub.pending.append(data)
             else:
-                self._enqueue(sub.writer, data)
+                self._enqueue(sub.writer, data, sub_id=sub.sub_id)
 
     # 等待已排队事件写出，供回放收尾、测试与服务关闭使用
     async def flush(self, writer: asyncio.StreamWriter | None = None) -> None:

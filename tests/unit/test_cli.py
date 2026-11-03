@@ -92,6 +92,8 @@ async def test_run_reads_file_and_persists_events(
             tool_schemas: list[dict[str, object]],
             bus: EventBus,
             run_id: str,
+            *,
+            step: int = 0,
         ) -> LlmResponse:
             self.calls += 1
             if self.calls == 1:
@@ -160,6 +162,8 @@ async def test_failed_run_returns_nonzero_and_prints_reason(
             tool_schemas: list[dict[str, object]],
             bus: EventBus,
             run_id: str,
+            *,
+            step: int = 0,
         ) -> LlmResponse:
             raise RuntimeError("model unavailable")
 

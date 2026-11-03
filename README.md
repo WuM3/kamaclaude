@@ -1,245 +1,116 @@
-# 🔌 KamaClaude · Stage S2
+# 🤖 KamaClaude · Stage S3
 
-> 把 Agent 从"CLI 里跑"变成"daemon 托管 + 多客户端可同时观察"——IPC、TCP、NDJSON、JSON-RPC 四件套全部上线
+> 让 Agent 学会自主规划 —— 任务拆解、依赖管理、八工具体系与可观测 Trace
 
 <div align="center">
 
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Asyncio](https://img.shields.io/badge/Async-asyncio-2E8B57)](https://docs.python.org/3/library/asyncio.html)
-[![IPC](https://img.shields.io/badge/IPC-TCP%20%2B%20NDJSON-00599C)]()
+[![TUI](https://img.shields.io/badge/TUI-Textual-1E1E1E)](https://github.com/Textualize/textual)
 [![Pydantic](https://img.shields.io/badge/Validation-Pydantic-E92063)](https://docs.pydantic.dev/)
-[![Textual](https://img.shields.io/badge/TUI-Textual-1E1E1E)](https://textualize.io/)
-[![Stage](https://img.shields.io/badge/Stage-s2-1F4B7A)](./docs/S2-IPC.md)
+[![Stage](https://img.shields.io/badge/Stage-s3-FF8C00)](./docs/S3-Agent-Planning.md)
 
-**daemon 常驻 · TCP 长连接 · 事件订阅 · 断线回放 · TUI 实时渲染**
+**自主规划 · 文件 CRUD · 依赖级联 · 流式 TUI · 统一 Trace**
 
 </div>
 
 ---
 
-## 📌 本分支：`stage/s2`
+## 📌 本分支：`stage/s3`
 
-基于 S1 单进程闭环，**S2 把 Agent 的执行权从 CLI 移到常驻 daemon**。CLI 和 Textual TUI 都变成客户端——通过 TCP 发送命令，通过同一条连接接收事件流。daemon 崩溃前、客户端断线后都不影响正在跑的 Agent。
+基于上游 S2（daemon + IPC + AgentLoop），**S3 引入自主规划能力和可观测基础设施**。这是 Agent 从"只会执行"到"会自己拆任务"的关键跃迁。
 
 ```
-S1 单进程闭环  →  S2 daemon + IPC（← 本分支）  →  S3 自主规划 + Trace  →  S4~S7 上游后续
+S1 单进程闭环  →  S2 双进程 daemon/IPC  →  S3 自主规划 + Trace（← 本分支）  →  S4+...
+                                        │
+                                        ├── 🧠 TaskManager + 任务工具
+                                        ├── 🛠️ 八工具体系（4 任务 + 4 执行）
+                                        ├── 🪟 Textual TUI（流式 + 折叠详情）
+                                        └── 📍 统一 Trace 系统
 ```
 
 ---
 
-## 🎯 S2 核心一句话
+## 🧠 S3 核心新增
 
-> daemon 统一托管所有 Agent 执行，EventBus 发布过程事件，`IpcEventBroadcaster` 按订阅筛选并推送给多客户端——一份事件落盘，一份广播，CLI 和 TUI 同时观察同一次 Run。
+### 1. Agent 自主规划
+
+LLM 可以调用**任务工具**来拆计划、声明依赖、标记进度：
+
+| 工具 | 类型 | 作用 |
+|------|------|------|
+| `task_create` | 📋 任务 | 创建任务并声明 `blocked_by` 依赖 |
+| `task_update` | 📋 任务 | 更新状态（pending → in_progress → completed） |
+| `task_list` | 📋 任务 | 查看当前计划摘要 |
+| `task_get` | 📋 任务 | 读取单个任务详情 |
+| `read_file` | 🔧 执行 | 读取文件内容 |
+| `list_dir` | 🔧 执行 | 浏览目录结构 |
+| `write_file` | 🔧 执行 | 创建或更新文件 |
+| `bash` | 🔧 执行 | 运行非交互 Shell 命令 |
+
+> 💡 关键设计：**任务也是 Tool**。这样 LLM 用同一套 tool_use 机制读/写计划，不需要额外的 prompt engineering 技巧。
+
+### 2. 依赖级联解除
+
+任务完成后，`TaskManager` 自动从其他任务的 `blocked_by` 列表中移除该任务 ID：
+
+```
+任务 1 完成 → 任务 2 的 blocked_by=[1] 变成 []（解除阻塞）
+           → 任务 3 的 blocked_by=[1,2] 变成 [2]（仍需等任务 2）
+```
+
+> ⚠️ 自动级联**只解除依赖**，不会自动把后续任务设为 `in_progress`——下一步仍由 LLM 决定。
+
+### 3. 统一 Trace 系统
+
+两条时间线交叉验证：
+
+| 文件 | 视角 | 回答的问题 |
+|------|------|-----------|
+| `runs/<run_id>/events.jsonl` | 单次任务 | 这次任务做了什么？ |
+| `~/.kama/traces/daemon.jsonl` | daemon 全局 | 数据从哪来、经哪些层、最终去哪？ |
+
+五个方向覆盖完整数据流：
+
+```
+CLIENT→CORE  ←→  CORE→CLIENT     (IPC 命令/响应)
+CORE                              (EventBus 内部事件)
+CORE→LLM     ←→  LLM→CORE        (模型调用/响应)
+```
+
+### 4. Textual TUI
+
+- ✅ **流式输出原地累积**：同一段回复始终更新同一个 `LLMStreamBlock`，不膨胀组件树
+- ✅ **工具调用块可折叠**：默认只显示工具名 + 状态 + 耗时，点击展开看参数和完整输出
+- ✅ **Markdown 延迟渲染**：流式阶段显示纯文本，块结束后统一渲染 Markdown，避免闪烁
 
 ---
 
-## 🏗️ S1 → S2 架构变化
+## 🏗️ 整体架构
 
-### S1：CLI 自己执行 Agent
-
-```mermaid
-flowchart LR
-    U[用户] --> CLI[CLI 进程]
-    CLI --> R[AgentRunner]
-    R --> B[EventBus]
-    B --> O[终端输出]
-    B --> F[(events.jsonl)]
 ```
-
-CLI 既是操作入口，也是执行进程。CLI 一退出，Agent 也随之消失。
-
-### S2：daemon 统一托管
-
-```mermaid
-flowchart LR
-    U[用户] --> CLI[CLI]
-    U --> TUI[Textual TUI]
-
-    CLI <-->|TCP / NDJSON| S[SocketServer]
-    TUI <-->|TCP / NDJSON| S
-
-    subgraph D[daemon 常驻进程]
-        S --> R[AgentRunner]
-        R --> B[EventBus]
-        B --> W[EventWriter]
-        B --> BC[IpcEventBroadcaster]
-    end
-
-    W --> F[(events.jsonl)]
-    BC --> S
+┌─────────────┐     TCP :7437      ┌─────────────────────────┐
+│  kama-tui   │ ◄────────────────► │    kama-core (daemon)    │
+│  (Textual)  │                    │                         │
+└─────────────┘                    │  ┌─ CoreApp（组件组装）  │
+                                   │  │                       │
+┌─────────────┐     Unix Socket    │  │  ├─ SocketServer      │
+│  kama (CLI)  │ ◄────────────────► │  │  ├─ EventBus          │
+└─────────────┘                    │  │  ├─ TraceWriter        │
+                                   │  │  └─ AgentRunner        │
+                                   │  │       │                │
+                                   │  │       ▼                │
+                                   │  │  AgentLoop（推理循环）  │
+                                   │  │       │                │
+                                   │  │       ▼                │
+                                   │  │  ToolRegistry          │
+                                   │  │   ├─ 4 任务工具 ─→ TaskManager (.tasks/*.json)
+                                   │  │   └─ 4 执行工具 ─→ 文件系统 / 子进程
+                                   │  │                        │
+                                   │  │  TracingProvider（包装 LLMProvider）
+                                   │  └─────────────────────────┘
+                                   └─────────────────────────┘
 ```
-
-三个直接收益：
-
-1. ✅ CLI 退出后，daemon 仍可继续运行 Agent
-2. ✅ CLI 和 TUI 能同时观看同一个 Run
-3. ✅ 客户端断线后凭 `run_id` 回放历史事件
-
----
-
-## 📦 组件职责速览
-
-| 组件 | 职责 | 生命周期 |
-|------|------|---------|
-| `daemon` | 托管 Agent、管理连接、广播事件 | **常驻** |
-| `SocketServer` | TCP 服务端，NDJSON 解析 + JSON-RPC 路由 | 随 daemon |
-| `SocketClient` | 发送命令 + 接收事件推送 | 随客户端 |
-| `AgentRunner` | 真正执行一次 Agent 目标 | 一次 Run |
-| `EventBus` | daemon 内部事件分发 | 随 daemon |
-| `EventWriter` | 事件落盘到 `events.jsonl` | 一次 Run |
-| `IpcEventBroadcaster` | 按订阅筛选 + 向客户端推送 | 随 daemon |
-
-**核心边界**：Agent 负责执行，EventBus 表达过程，daemon 托管任务，IPC 跨进程传输，客户端负责交互与展示。
-
----
-
-## 🔄 一次任务的完整链路
-
-```mermaid
-sequenceDiagram
-    participant U as 用户
-    participant C as CLI / TUI
-    participant SC as SocketClient
-    participant SS as SocketServer
-    participant R as AgentRunner
-    participant B as EventBus
-    participant BC as Broadcaster
-
-    U->>C: 输入目标
-    C->>SC: connect()
-    SC->>SS: 建立 TCP 连接
-    C->>SC: event.subscribe(topics, scope)
-    SC->>SS: JSON-RPC 请求
-    SS-->>SC: subscription_id
-    C->>SC: agent.run(goal)
-    SS->>R: create_task(run)   ← 后台执行，立即返回
-    SS-->>SC: run_id
-    R->>B: run.started / tool.* / llm.token
-    B->>BC: 广播事件
-    BC-->>SC: event.push
-    SC-->>C: on_event(event)
-    R->>B: run.finished
-```
-
-> ⚠️ **必须先 `event.subscribe` 再 `agent.run`**——后台任务可能很快发布 `run.started`，订阅尚未建立时实时事件没有接收者。
-
----
-
-## 🧠 关键机制速览
-
-### CLI 只做四件事
-
-```python
-client = SocketClient(host, port)
-await client.connect()
-loop_task = asyncio.create_task(client.run_event_loop())  # 启动接收循环
-
-await client.send_command("event.subscribe", {...})       # 1. 订阅
-result = await client.send_command("agent.run", {"goal": goal})  # 2. 发起
-await finished.wait()                                     # 3. 等待结束
-loop_task.cancel(); await loop_task                       # 4. 清理
-```
-
-### SocketClient._dispatch：一条连接分两类消息
-
-```python
-async def _dispatch(self, message):
-    if message.get("method") == "event.push":     # 事件推送
-        for handler in self._event_handlers:
-            await handler(message["params"]["event"])
-        return
-
-    future = self._pending.pop(message["id"])      # 命令响应
-    if "error" in message:
-        future.set_exception(IpcError.from_response(...))
-    else:
-        future.set_result(message.get("result"))
-```
-
-### IpcEventBroadcaster：两层过滤 + 先记后删
-
-```python
-for sub in list(self._subscriptions):     # 遍历快照，避免遍历时删漏
-    if not self._matches_topic(event_type, sub.topics):
-        continue
-    if not self._matches_scope(run_id, sub.scope):
-        continue
-    try:
-        sub.writer.write(event_bytes)
-        await sub.writer.drain()
-    except (ConnectionResetError, BrokenPipeError):
-        dead.append(sub.writer)
-
-for writer in dead:                       # 统一删死连接
-    self.unsubscribe(writer)
-```
-
-### ContextVar：每个异步任务独立上下文
-
-```python
-_writer_var: ContextVar[asyncio.StreamWriter] = ContextVar("writer")
-
-# SocketServer 处理请求前：
-_writer_var.set(writer)
-result = await handler(req.params)
-
-# handler 内部：
-def _subscribe_handler(self, params):
-    writer = _writer_var.get()            # 拿到当前请求的 writer
-    ...
-```
-
-普通全局变量会被并发请求覆盖；ContextVar 为每个 `create_task()` 保存独立副本。
-
----
-
-## 🗂️ S2 新增/修改的关键文件
-
-| 文件 | 职责 |
-|------|------|
-| `src/kama_claude/core/daemon.py` | **daemon 主进程** — 启动 SocketServer、托管 EventBus/Broadcaster |
-| `src/kama_claude/core/ipc/server.py` | **SocketServer** — TCP accept + NDJSON 解析 + JSON-RPC 路由 |
-| `src/kama_claude/core/ipc/client.py` | **SocketClient** — send_command + Future 配对 + _dispatch |
-| `src/kama_claude/core/ipc/broadcaster.py` | **IpcEventBroadcaster** — topic/scope 过滤 + 死连接清理 |
-| `src/kama_claude/core/ipc/protocol.py` | **JSON-RPC 2.0 + NDJSON 协议定义** |
-| `src/kama_claude/core/ipc/replay.py` | **事件回放** — 读 events.jsonl 并重新推送 |
-| `src/kama_claude/tui/` | **Textual TUI** — worker + token 缓冲 + 实时渲染 |
-
----
-
-## 🧪 手动验证
-
-```bash
-# Terminal A：启动 daemon
-uv run kama-core
-
-# Terminal B：启动 TUI（实时观察）
-uv run kama-tui
-
-# Terminal C：CLI 发起任务
-uv run kama run --goal "总结 README.md 的主要章节"
-```
-
-检查点：
-- CLI 和 TUI 是否展示相同 `run_id`
-- 两个客户端是否都能看到工具调用与模型输出
-- CLI 退出后 daemon 是否继续运行（`netstat -ano | findstr :7437`）
-- TUI 断线重连 + `replay_from_run` 是否恢复历史
-
----
-
-## 🐛 常见坑速查
-
-| 症状 | 原因 | 解决方案 |
-|------|------|---------|
-| `send_command()` 一直等待 | 接收循环没启动 | 先 `create_task(run_event_loop())` 再发命令 |
-| CLI 收不到 `run.started` | 先跑再订阅 | 订阅成功后再 `agent.run` |
-| 多客户端事件串线 | 普通全局变量保存 writer | ContextVar 或显式传连接上下文 |
-| 遍历时漏发事件 | 边遍历边删死连接 | 遍历快照 `list(...)` + 先记后删 |
-| 慢客户端拖慢所有人 | 广播器顺序 `drain()` | 每连接独立发送队列 |
-| `Task exception was never retrieved` | 后台 Task 异常无人读取 | done callback 调 `task.result()` |
-| 回放后缺一条新事件 | 历史与实时之间有窗口 | 递增 `seq` + 高水位游标 |
-| TUI 断线前最后一段文字丢失 | token 缓冲未 flush | 连接清理 finally 中 flush |
 
 ---
 
@@ -247,7 +118,53 @@ uv run kama run --goal "总结 README.md 的主要章节"
 
 | 文档 | 内容 | 适合谁 |
 |------|------|--------|
-| [🔌 S2 IPC 深度指南](./docs/S2-IPC.md) | SocketClient/Server/Broadcaster/Replay/Textual 全链路 + 外卖类比 + 一页速记 | 想彻底理解 IPC 架构 |
+| [📋 S3 自主规划深度指南](./docs/S3-Agent-Planning.md) | Run 启动、TaskManager、blocked_by 级联、Bash 工具、流式 TUI、错误分层排查 | 想彻底理解 Agent 内部工作原理 |
+| [📍 S3 Trace 系统深度指南](./docs/S3-Trace-System.md) | TraceRecord 格式、TraceWriter 队列、四个埋点、Wrapper 模式、daemon 全局时间线 | 想学习如何为 Agent 系统增加可观测性 |
+
+---
+
+## 🧪 运行
+
+```bash
+# 启动 daemon
+uv run kama-core
+
+# 另开终端，发一个需要规划的复杂目标
+uv run kama-tui
+# 输入: "分析 src/kama_claude/core 目录结构，找出可以拆分的模块"
+
+# 查看 Trace
+uv run kama trace --follow
+uv run kama trace --layer llm --raw | jq 'select(.kind == "api_call")'
+```
+
+---
+
+## 🗂️ S3 新增/修改的关键文件
+
+| 文件 | 职责 |
+|------|------|
+| `src/kama_claude/core/task/model.py` | Task / TaskStatus 数据模型 |
+| `src/kama_claude/core/task/manager.py` | 文件 CRUD + 依赖级联 |
+| `src/kama_claude/core/tools/builtin/task_*.py` | 四个任务工具的 schema 与 invoke |
+| `src/kama_claude/core/tools/builtin/bash.py` | 子进程、超时、退出码、编码 |
+| `src/kama_claude/core/trace/writer.py` | TraceWriter + asyncio.Queue 后台写入 |
+| `src/kama_claude/core/trace/provider.py` | TracingProvider（Wrapper 模式） |
+| `src/kama_claude/core/app.py` | CoreApp 串联所有组件（构造函数注入） |
+| `src/kama_claude/core/runner.py` | AgentRunner 组装 TaskManager + ToolRegistry |
+| `src/kama_claude/tui/app.py` | Textual TUI（LLMStreamBlock + ToolCallBlock） |
+
+---
+
+## 🐛 常见坑速查
+
+| 症状 | 可能原因 | 查哪里 |
+|------|---------|--------|
+| `bash ✗ [exit 255] 找不到文件 head` | Windows 用 cmd.exe 但模型生成了 Bash 语法 | `BashTool` 的 shell 启动参数 |
+| `HTTP 200 OK` 但模型没生成 tool_use | 模型层问题，不是网络问题 | Trace 的 `api_call` messages 和 `api_response` |
+| 任务创建成功但 `task_list` 看不到 | 四个工具没共享同一个 TaskManager 实例 | `AgentRunner._build_registry()` |
+| TUI 工具块点不开 | 工具还在执行中（`_finished=False`） | `ToolCallBlock.on_click` |
+| daemon 重启后任务丢失 | S3 只有文件 CRUD，还没有 SQLite 持久化 | 后续 S8 解决 |
 
 ---
 
@@ -255,9 +172,8 @@ uv run kama run --goal "总结 README.md 的主要章节"
 
 | 分支 | 定位 |
 |------|------|
-| `stage/s1` | 单进程闭环 — AgentLoop + EventBus + events.jsonl |
-| **`stage/s2`** | **当前分支 — daemon + IPC + 多客户端** |
-| `stage/s3` | 自主规划 + Trace + 八工具体系 |
-| `stage/s4` ~ `stage/s7` | 上游后续阶段 |
+| `stage/s0` ~ `stage/s2` | S3 的前置基础能力（单进程 loop → 双进程 daemon/IPC） |
+| **`stage/s3`** | **当前分支 — 自主规划 + Trace + 八工具体系** |
+| `stage/s4` ~ `stage/s7` | 后续阶段 |
 | `s8` | Windows 二次开发：SQLite 持久化 + 跨重启恢复 |
 | `s9` | Windows 二次开发：统一摘要 + Tool Result 截断 |

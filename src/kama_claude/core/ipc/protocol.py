@@ -65,6 +65,14 @@ class IpcError(RuntimeError):
         return cls(error.get("code", INTERNAL_ERROR), error.get("message", "unknown"))
 
 
+class HandlerError(Exception):
+    # 保存业务错误的结构化信息，供 SocketServer 转换为 JSON-RPC 错误
+    def __init__(self, code: int, message: str, data: Any = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.data = data
+
+
 # 构造一个 JSON-RPC 错误响应对象
 def make_error(id: str | None, code: int, message: str, data: Any = None) -> JsonRpcError:
     return JsonRpcError(id=id, error=JsonRpcErrorObject(code=code, message=message, data=data))

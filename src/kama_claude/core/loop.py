@@ -43,9 +43,11 @@ class AgentLoop:
                 try:
                     response = await self._provider.chat(
                         messages=context.messages,
+                        # 返回所有工具的 Anthropic 格式 schema 列表
                         tool_schemas=self._registry.tool_schemas(),
                         bus=self._bus,
                         run_id=context.run_id,
+                        step=context.step,
                     )
                 except Exception as exc:
                     logger.error("LLM request failed: %s", exc)
@@ -53,6 +55,8 @@ class AgentLoop:
                     break
 
                 # 先保存模型发出的工具请求，后面的工具结果才能与请求对应。
+
+                # 把请求放进上下文
                 blocks: list[dict[str, object]] = []
                 if response.text:
                     blocks.append({"type": "text", "text": response.text})
@@ -65,14 +69,21 @@ class AgentLoop:
                 # 工具在本进程执行；错误也作为结果写回，让模型有机会调整策略。
                 if response.stop_reason == "tool_use":
                     for tc in response.tool_calls:
+                        # tc 是模型提出的工具请求数据。例如 name="task_create"，
+                        # input={"subject": "读取样例数字"}；模型此时只提出了要求。
+                        # 把请求和 Runner 准备好的工具名录交给 invoke_tool，进入 invocation.py。
                         # 校验参数、限时调用工具并发布事件；普通工具错误转为结果，取消继续传播。
                         result = await invoke_tool(
                             self._registry, tc, self._bus, context.run_id
                         )
+                        # 工具完成后返回到这里；result 是 ToolResult，content 是结果文字。
+                        # task_create 成功时，content 是任务 JSON 字符串，含新任务的编号。
+                        # 将它与 tc.id 对上并追加到 messages，下一轮模型才知道创建结果。
                         context.add_tool_result(tc.id, result.content, is_error=result.is_error)
 
                 # 同一轮既完成目标又到达上限时，以完成目标为准。
                 if response.stop_reason == "end_turn":
+                    context.result = response.text or ""
                     context.mark_success()
                 elif context.step >= context.max_steps:
                     context.mark_failed("exceeded_max_steps")

@@ -5,7 +5,10 @@ import datetime
 import logging
 import signal
 import time
+from pathlib import Path
 from typing import Any
+
+from pydantic import BaseModel
 
 import kama_claude
 from kama_claude.core.bus.commands import (
@@ -21,11 +24,12 @@ from kama_claude.core.config import KamaConfig, get_config
 from kama_claude.core.context import ExecutionContext
 from kama_claude.core.events.bus import EventBus
 from kama_claude.core.ipc.broadcaster import IpcEventBroadcaster
-from kama_claude.core.ipc.protocol import RUN_ALREADY_ACTIVE, IpcError
 from kama_claude.core.ipc.replay import EventReplay
 from kama_claude.core.ipc.server import SocketServer, get_connection_writer
 from kama_claude.core.logging_setup import setup_logging
 from kama_claude.core.runs import events_file, new_run_id
+from kama_claude.core.trace.record import TraceRecord
+from kama_claude.core.trace.writer import TraceWriter
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +42,9 @@ class CoreApp:
         self._broadcaster = IpcEventBroadcaster()
         self._bus.subscribe(self._broadcaster.handle)
         self._current_run_task: asyncio.Task[ExecutionContext] | None = None
+        self._running_runs: set[asyncio.Task[ExecutionContext]] = set()
         self._config: KamaConfig | None = None
+        self._trace: TraceWriter | None = None
         self._maintenance_tasks: set[asyncio.Task[None]] = set()
 
     # 处理 core.ping 请求，返回服务版本、运行时长和接收时间
@@ -58,17 +64,16 @@ class CoreApp:
         assert self._config is not None
         cmd = AgentRunCommand.model_validate(params)
 
-        if self._current_run_task is not None and not self._current_run_task.done():
-            raise IpcError(RUN_ALREADY_ACTIVE, "a run is already in progress")
-
         run_id = new_run_id()
-        runner = AgentRunner(self._config, bus=self._bus)
+        runner = AgentRunner(self._config, bus=self._bus, trace=self._trace)
         self._current_run_task = asyncio.create_task(runner.run(cmd.goal, run_id=run_id))
+        self._running_runs.add(self._current_run_task)
         self._current_run_task.add_done_callback(lambda task: self._report_run_result(run_id, task))
         return AgentRunResult(run_id=run_id)
 
     # 读取后台任务结果；初始化等未预期异常也广播失败，避免客户端等待失联任务
     def _report_run_result(self, run_id: str, task: asyncio.Task[ExecutionContext]) -> None:
+        self._running_runs.discard(task)
         try:
             task.result()
         except asyncio.CancelledError:
@@ -88,6 +93,22 @@ class CoreApp:
             )
             self._maintenance_tasks.add(notification)
             notification.add_done_callback(self._maintenance_tasks.discard)
+
+    # 将总线事件写入系统时间线，保留运行编号供 trace 命令筛选
+    async def _trace_event_handler(self, event: BaseModel) -> None:
+        assert self._trace is not None
+        data = event.model_dump()
+        self._trace.emit(
+            TraceRecord(
+                ts=datetime.datetime.now(datetime.UTC).isoformat(),
+                direction="CORE",
+                layer="event",
+                kind="event",
+                run_id=data.get("run_id"),
+                step=data.get("step"),
+                data=data,
+            )
+        )
 
     # 注册客户端事件订阅，可选先回放 events.jsonl 历史再接收实时流
     async def _subscribe_handler(self, params: dict[str, Any]) -> EventSubscribeResult:
@@ -111,6 +132,7 @@ class CoreApp:
                     cmd.topics,
                     after_seq=cmd.after_seq,
                     scope=cmd.scope,
+                    subscription_id=sub_id,
                 )
                 self._broadcaster.activate(sub_id, cmd.replay_from_run, high_watermark)
             except BaseException:
@@ -138,33 +160,48 @@ class CoreApp:
         self._config = get_config()
         setup_logging(self._config)
 
-        server = SocketServer(self._config.host, self._config.port, self._broadcaster)
+        if self._config.trace.enabled:
+            self._trace = TraceWriter(Path(self._config.trace.file).expanduser())
+            await self._trace.start()
+            self._bus.subscribe(self._trace_event_handler)
+        self._bus.unsubscribe(self._broadcaster.handle)
+        self._broadcaster = IpcEventBroadcaster(trace=self._trace)
+        self._bus.subscribe(self._broadcaster.handle)
+
+        server = SocketServer(
+            self._config.host,
+            self._config.port,
+            self._broadcaster,
+            trace=self._trace,
+        )
         server.register("core.ping", self._ping_handler)
         server.register("agent.run", self._agent_run_handler)
         server.register("event.subscribe", self._subscribe_handler)
 
-        addr = await server.start()
-        logger.info("kama-core %s listening addr=%s", kama_claude.__version__, addr)
-        logger.info("config: %s", self._config)
-
-        loop = asyncio.get_running_loop()
-        shutdown = asyncio.Event()
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            try:
-                loop.add_signal_handler(sig, shutdown.set)
-            except NotImplementedError:
-                # Windows 的 Ctrl+C 由 asyncio.run() 取消主任务，随后执行 finally。
-                pass
-
         try:
+            addr = await server.start()
+            logger.info("kama-core %s listening addr=%s", kama_claude.__version__, addr)
+            logger.info("config: %s", self._config)
+
+            loop = asyncio.get_running_loop()
+            shutdown = asyncio.Event()
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                try:
+                    loop.add_signal_handler(sig, shutdown.set)
+                except NotImplementedError:
+                    # Windows 的 Ctrl+C 由 asyncio.run() 取消主任务，随后执行 finally。
+                    pass
             await shutdown.wait()
         finally:
             logger.info("shutting down")
             server.close()
             try:
+                tasks = set(self._running_runs)
                 if self._current_run_task is not None and not self._current_run_task.done():
-                    self._current_run_task.cancel()
-                    await asyncio.gather(self._current_run_task, return_exceptions=True)
+                    tasks.add(self._current_run_task)
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
                 await asyncio.gather(*self._maintenance_tasks, return_exceptions=True)
                 try:
                     await self._broadcaster.flush()
@@ -174,7 +211,12 @@ class CoreApp:
                 try:
                     await self._broadcaster.close()
                 finally:
-                    await server.stop()
+                    try:
+                        await server.stop()
+                    finally:
+                        if self._trace is not None:
+                            self._bus.unsubscribe(self._trace_event_handler)
+                            await self._trace.stop()
             logger.info("shutdown complete")
 
 

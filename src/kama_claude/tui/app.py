@@ -4,120 +4,233 @@ import asyncio
 import json
 from typing import Any
 
+from rich.markdown import Markdown
 from rich.markup import escape
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.widgets import Input, Label, RichLog
+from textual.containers import VerticalScroll
+from textual.widget import Widget
+from textual.widgets import Input, Label, Static
 
+from kama_claude.core.config import KamaConfig
 from kama_claude.core.ipc.client import IpcError, SocketClient
 
 
-class KamaTuiApp(App[None]):
-    """KamaClaude 终端 UI：实时显示 daemon 事件流，支持断线自动重连。"""
+# 为折叠摘要截取指定长度的文字
+def _preview(s: str, n: int) -> str:
+    return s[:n] + "…" if len(s) > n else s
 
-    TITLE = "KamaClaude TUI"
-    BINDINGS = [Binding("q", "quit", "Quit"), Binding("ctrl+q", "quit", "Quit")]
+
+# 将工具参数格式化为保留中文的 JSON
+def _params_str(params: dict[str, Any]) -> str:
+    return json.dumps(params, ensure_ascii=False)
+
+
+class LLMStreamBlock(Static):
+
+    DEFAULT_CSS = "LLMStreamBlock { padding: 0 2; color: $text; }"
+
+    # 初始化为空文本块
+    def __init__(self) -> None:
+        super().__init__("", markup=False)
+        self._text = ""
+        self._finished = False
+
+    # 追加一个 token 并刷新显示
+    def append_token(self, token: str) -> None:
+        self._text += token
+        self.update(self._text)
+
+    # 回复完成后统一解析 Markdown，多次结束事件不会重复渲染
+    def finish(self) -> None:
+        if not self._finished:
+            self._finished = True
+            self.update(Markdown(self._text))
+
+
+class ToolCallBlock(Widget):
+
+    DEFAULT_CSS = """
+    ToolCallBlock { height: auto; padding: 0 0; }
+    ToolCallBlock > .detail { display: none; padding: 0 4; color: $text-muted; }
+    ToolCallBlock.expanded > .detail { display: block; }
+    """
+
+    # 初始化工具调用信息
+    def __init__(self, tool_name: str, params: dict[str, Any]) -> None:
+        super().__init__()
+        self._tool_name = tool_name
+        self._params = params
+        self._params_full = _params_str(params)
+        self._output = ""
+        self._elapsed_ms = 0
+        self._is_error = False
+        self._finished = False
+
+    # 创建工具摘要与可展开的详情区域
+    def compose(self) -> ComposeResult:
+        yield Static(self._summary(), classes="summary")
+        yield Static("", classes="detail")
+
+    # 生成摘要行文本
+    def _summary(self) -> str:
+        name = escape(self._tool_name)
+        if self._finished:
+            color, icon, status = (
+                ("red", "✗", "failed") if self._is_error else ("green", "✓", "done")
+            )
+            return (
+                f"  [{color}]{icon}[/{color}] [bold]{name}[/bold]  "
+                f"[{color}]{status}[/{color}]  [dim]{self._elapsed_ms}ms  ▸ click to expand[/dim]"
+            )
+        return f"  [yellow]✎[/yellow] [bold]{name}[/bold]  [yellow]running[/yellow]"
+
+    # 工具调用完成时更新结果并刷新摘要（widget 未挂载时跳过 DOM 更新）
+    def set_result(self, output: str, elapsed_ms: int, *, is_error: bool = False) -> None:
+        self._output = output
+        self._elapsed_ms = elapsed_ms
+        self._is_error = is_error
+        self._finished = True
+        if self.children:
+            self.query_one(".summary", Static).update(self._summary())
+
+    # 点击时切换展开/折叠状态
+    def on_click(self) -> None:
+        if not self._finished:
+            return
+        if "expanded" in self.classes:
+            self.remove_class("expanded")
+        else:
+            detail = self.query_one(".detail", Static)
+            detail.update(
+                f"[dim]params:[/dim]\n    {escape(self._params_full)}\n"
+                f"[dim]output:[/dim]\n    {escape(self._output)}\n"
+                f"[dim]elapsed:[/dim] {self._elapsed_ms}ms"
+            )
+            self.add_class("expanded")
+
+
+class KamaTuiApp(App[None]):
+
+    TITLE = "KamaClaude"
+    BINDINGS = [
+        Binding("q", "quit", "quit"),
+        Binding("ctrl+q", "quit", "quit"),
+    ]
     RECONNECT_DELAY = 2.0
     CSS = """
-    Screen { layout: vertical; }
-    #status {
+    Screen { background: $background; }
+    #header {
         height: 1;
         background: $primary;
         color: $text;
         padding: 0 1;
     }
-    #log { height: 1fr; }
+    #log-view {
+        height: 1fr;
+    }
     #goal { dock: bottom; }
+    Static.run-header { color: cyan; padding: 1 2 0 2; }
+    Static.step-divider { color: $text-muted; padding: 0 2; }
+    Static.run-ok { color: green; padding: 0 2 1 2; }
+    Static.run-err { color: red; padding: 0 2 1 2; }
+    Static.usage { padding: 0 2; }
+    Static.log-line { padding: 0 2; }
     """
 
-    # 初始化连接参数和 token 缓冲区
+    # 初始化连接参数和 TUI 内部状态
     def __init__(self, host: str, port: int, replay_run_id: str | None = None) -> None:
         super().__init__()
         self._host = host
         self._port = port
         self._replay_run_id = replay_run_id
-        self._token_buf = ""
         self._client: SocketClient | None = None
+        self._current_llm: LLMStreamBlock | None = None
+        self._current_llm_run: str | None = None
+        self._llm_streams: dict[str, LLMStreamBlock] = {}
+        self._pending_tool_blocks: dict[tuple[str, str], ToolCallBlock] = {}
         self._last_sequences: dict[str, int] = {}
-        self._last_run_id: str | None = replay_run_id
+        self._last_run_id = replay_run_id
 
-    # 构建 UI：顶部状态栏 + 可滚动事件日志
+    # 创建连接状态、终端滚动区和目标输入框
     def compose(self) -> ComposeResult:
-        yield Label("● connecting...", id="status")
-        yield RichLog(id="log", highlight=True, markup=True)
+        yield Label("[bold]KamaClaude[/bold]  [dim]connecting...[/dim]", id="header")
+        yield VerticalScroll(id="log-view")
         yield Input(placeholder="输入目标后按 Enter，Ctrl+Q 退出", id="goal", disabled=True)
 
-    # 挂载后启动 socket 连接 worker
+    # 挂载界面后启动后台连接任务
     def on_mount(self) -> None:
         self.run_worker(self._socket_loop(), exclusive=True, name="socket")
 
-    # 输入目标后通过当前连接提交，界面只负责通信和展示
+    # 提交输入目标，服务端确认接收后清空输入框
     async def on_input_submitted(self, event: Input.Submitted) -> None:
-        run_id = await self.submit_goal(event.value)
-        if run_id is not None:
+        if await self.submit_goal(event.value) is not None:
             event.input.value = ""
 
-    # 提交一次目标并返回服务端的运行编号，失败时显示协议错误
+    # 通过现有连接提交运行目标，错误直接显示在终端区域
     async def submit_goal(self, goal: str) -> str | None:
         goal = goal.strip()
         if not goal:
             return None
-        log = self.query_one("#log", RichLog)
         if self._client is None:
-            log.write("[red]Core 尚未连接[/red]")
+            self._append(Static("[red]Core 尚未连接[/red]", classes="log-line"))
             return None
         try:
             result = await self._client.send_command("agent.run", {"goal": goal})
             return str(result["run_id"])
         except (IpcError, OSError, TimeoutError) as exc:
-            log.write(f"[red]任务提交失败：{escape(str(exc))}[/red]")
+            self._append(Static(f"[red]任务提交失败：{escape(str(exc))}[/red]", classes="log-line"))
             return None
 
-    # 管理 SocketClient 生命周期：连接、订阅、接收事件、断线重连
+    # 向日志视图追加一个 widget 并滚动到底部
+    def _append(self, widget: Widget) -> None:
+        log_view = self.query_one("#log-view", VerticalScroll)
+        log_view.mount(widget)
+        log_view.scroll_end(animate=False)
+
+    # 仅结束指定 Run 的流式块，其他运行和断线续传可以继续原地累积
+    def _break_llm(self, run_id: str) -> None:
+        block = self._llm_streams.pop(run_id, None)
+        if block is not None:
+            block.finish()
+        if self._current_llm_run == run_id:
+            self._current_llm = None
+            self._current_llm_run = None
+
+    # 管理 SocketClient 生命周期：连接、订阅事件、断线重连
     async def _socket_loop(self) -> None:
-        log = self.query_one("#log", RichLog)
-        status = self.query_one("#status", Label)
+        header = self.query_one("#header", Label)
         goal_input = self.query_one("#goal", Input)
 
         while True:
-            client = SocketClient(
-                self._host,
-                self._port,
-                last_sequences=self._last_sequences,
-            )
+            client = SocketClient(self._host, self._port, last_sequences=self._last_sequences)
+            self._client = None
             try:
                 await client.connect()
             except (ConnectionRefusedError, OSError):
-                status.update("● not connected — retrying in 2s")
+                header.update("[bold]KamaClaude[/bold]  [red]not connected — retrying...[/red]")
                 await asyncio.sleep(self.RECONNECT_DELAY)
                 continue
 
-            status.update(f"● connected  {self._host}:{self._port}")
+            header.update(
+                f"[bold]KamaClaude[/bold]  [dim]{self._host}:{self._port}[/dim]"
+            )
             loop_task = asyncio.create_task(client.run_event_loop())
 
+            # 保存已渲染的运行游标，重连时只补发缺失事件
             async def on_event(event: dict[str, Any]) -> None:
                 run_id, seq = event.get("run_id"), event.get("seq")
                 if isinstance(run_id, str):
                     self._last_run_id = run_id
                     if isinstance(seq, int):
-                        self._last_sequences[run_id] = max(
-                            seq,
-                            self._last_sequences.get(run_id, 0),
-                        )
-                self._handle_event(event, log)
+                        self._last_sequences[run_id] = max(seq, self._last_sequences.get(run_id, 0))
+                self._handle_event(event)
 
             client.on_event(on_event)
 
             try:
                 params: dict[str, Any] = {
-                    "topics": [
-                        "run.*",
-                        "step.*",
-                        "tool.*",
-                        "llm.token",
-                        "llm.usage",
-                        "log.*",
-                    ],
+                    "topics": ["run.*", "step.*", "tool.*", "llm.token", "llm.usage", "log.*"],
                     "scope": "global",
                 }
                 if self._last_run_id is not None:
@@ -127,69 +240,132 @@ class KamaTuiApp(App[None]):
                 self._client = client
                 goal_input.disabled = False
                 await loop_task
-            except (IpcError, OSError, TimeoutError) as e:
-                status.update(f"● subscribe error — {e}")
+            except (IpcError, OSError, TimeoutError) as exc:
+                header.update(
+                    f"[bold]KamaClaude[/bold]  [red]subscribe error: {escape(str(exc))}[/red]"
+                )
             finally:
-                self._client = None
                 goal_input.disabled = True
                 self._last_sequences.update(client.last_sequences)
                 if not loop_task.done():
                     loop_task.cancel()
                 await asyncio.gather(loop_task, return_exceptions=True)
-                self._flush_tokens(log)
+                self._client = None
                 await client.close()
 
-            status.update("● disconnected — retrying in 2s")
+            header.update("[bold]KamaClaude[/bold]  [dim]disconnected — retrying...[/dim]")
             await asyncio.sleep(self.RECONNECT_DELAY)
 
-    # 将 llm.token 累积缓冲区写入日志并清空
-    def _flush_tokens(self, log: RichLog) -> None:
-        if self._token_buf:
-            log.write(escape(self._token_buf))
-            self._token_buf = ""
-
-    # 根据事件 type 字段格式化并写入 RichLog，llm.token 累积后整体写入
-    def _handle_event(self, event: dict[str, Any], log: RichLog) -> None:
+    # 根据事件 type 路由到对应渲染逻辑
+    def _handle_event(self, event: dict[str, Any]) -> None:
         t = event.get("type", "")
+        run_id = str(event.get("run_id", ""))
 
         if t == "llm.token":
-            self._token_buf += event.get("token", "")
+            token = event.get("token", "")
+            block = self._llm_streams.get(run_id)
+            if block is None:
+                block = LLMStreamBlock()
+                self._llm_streams[run_id] = block
+                self._append(block)
+            self._current_llm = block
+            self._current_llm_run = run_id
+            block.append_token(token)
             return
 
-        self._flush_tokens(log)
+        if t in {
+            "run.started", "step.started", "tool.call_started", "tool.call_finished",
+            "tool.call_failed", "llm.usage", "step.finished", "run.finished",
+        }:
+            self._break_llm(run_id)
 
         if t == "run.started":
-            log.write(
-                f"[bold blue]▶ run[/bold blue]  {event.get('run_id', '')}  "
-                f"{escape(str(event.get('goal', '')))}"
-            )
+            run_id = escape(str(event.get("run_id", "")))
+            goal = escape(str(event.get("goal", "")))
+            self._append(Static(
+                f"[bold cyan]▶ run[/bold cyan]  [dim]{run_id}[/dim]\n"
+                f"  [dim]goal:[/dim] {goal}",
+                classes="run-header",
+            ))
+
         elif t == "step.started":
-            log.write(f"[bold]  step {event.get('step')}[/bold]  planning...")
+            step = event.get("step", "")
+            self._append(Static(
+                f"[dim]── step {step} {'─' * 48}[/dim]",
+                classes="step-divider",
+            ))
+
         elif t == "tool.call_started":
-            params_str = json.dumps(event.get("params", {}), ensure_ascii=False)
-            log.write(f"[green]  tool[/green]  {event.get('tool_name', '')}  {escape(params_str)}")
+            tool_use_id = str(event.get("tool_use_id", ""))
+            tool_name = str(event.get("tool_name", ""))
+            params = event.get("params") or {}
+            tc_block = ToolCallBlock(tool_name, params)
+            self._pending_tool_blocks[(run_id, tool_use_id)] = tc_block
+            self._append(tc_block)
+
         elif t == "tool.call_finished":
-            log.write(
-                f"[green]  tool[/green]  {event.get('tool_name', '')} "
-                f"✓  {event.get('elapsed_ms')}ms"
-            )
+            tool_use_id = str(event.get("tool_use_id", ""))
+            elapsed_ms = int(event.get("elapsed_ms") or 0)
+            output = str(event.get("output") or "")
+            key = (run_id, tool_use_id)
+            if key in self._pending_tool_blocks:
+                tc_done = self._pending_tool_blocks.pop(key)
+                tc_done.set_result(output, elapsed_ms)
+
         elif t == "tool.call_failed":
-            log.write(
-                f"[red]  tool[/red]  {event.get('tool_name', '')} "
-                f"✗  {escape(str(event.get('error_message', '')))}"
-            )
-        elif t == "step.finished":
-            log.write(f"  step {event.get('step')}  done")
+            tool_use_id = str(event.get("tool_use_id", ""))
+            elapsed_ms = int(event.get("elapsed_ms") or 0)
+            error_msg = str(event.get("error_message") or "")
+            key = (run_id, tool_use_id)
+            if key in self._pending_tool_blocks:
+                tc_done = self._pending_tool_blocks.pop(key)
+                tc_done.set_result(error_msg, elapsed_ms, is_error=True)
+
         elif t == "run.finished":
-            s = event.get("status", "")
-            color = "green" if s == "success" else "red"
-            log.write(f"[{color}]■ run[/{color}]  {s}  {event.get('steps')} steps")
+            status = event.get("status", "")
+            steps = event.get("steps", 0)
+            reason = escape(str(event.get("reason") or ""))
+            for key in list(self._pending_tool_blocks):
+                if key[0] == run_id:
+                    pending = self._pending_tool_blocks.pop(key)
+                    pending.set_result(
+                        str(event.get("reason") or "Run finished before the tool returned"),
+                        0,
+                        is_error=True,
+                    )
+            if status == "success":
+                self._append(Static(
+                    f"[bold green]✓ completed[/bold green]  [dim]{steps} steps[/dim]",
+                    classes="run-ok",
+                ))
+            else:
+                detail = f"  [dim]{reason}[/dim]" if reason else ""
+                self._append(Static(
+                    f"[bold red]✗ failed[/bold red]{detail}  [dim]{steps} steps[/dim]",
+                    classes="run-err",
+                ))
+
         elif t == "llm.usage":
-            log.write(
-                f"[dim]  usage[/dim]  in={event.get('input_tokens')} "
+            self._append(Static(
+                f"[dim]  tokens  "
+                f"in={event.get('input_tokens')} "
                 f"out={event.get('output_tokens')} "
-                f"cache_read={event.get('cache_read_input_tokens')}"
-            )
+                f"cache={event.get('cache_read_input_tokens')}[/dim]",
+                classes="usage",
+            ))
+
         elif t == "log.line":
-            level = event.get("level", "INFO")
-            log.write(f"[dim]{level}[/dim]  {event.get('source', '')}  {event.get('message', '')}")
+            level = escape(str(event.get("level", "INFO")))
+            color = "bold red" if level == "ERROR" else ("yellow" if level == "WARNING" else "dim")
+            self._append(Static(
+                f"[{color}]{level}[/{color}]  "
+                f"[dim]{escape(str(event.get('source', '')))}[/dim]  "
+                f"{escape(str(event.get('message', '')))}",
+                classes="log-line",
+            ))
+
+
+# TUI 入口：读取配置并启动 KamaTuiApp
+def run(config: KamaConfig, replay_run_id: str | None = None) -> None:
+    app = KamaTuiApp(config.host, config.port, replay_run_id=replay_run_id)
+    app.run()

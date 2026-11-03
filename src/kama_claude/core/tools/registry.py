@@ -9,14 +9,20 @@ class ToolRegistry:
 
     # 注册工具；同名覆盖
     def register(self, tool: BaseTool) -> None:
+        # Runner 传进来的是已经创建好的工具对象，连同它保存的 TaskManager 一起保留。
+        # 例如 self._tools["task_create"] = 那个 TaskCreateTool 对象；这里只保存，不执行。
         self._tools[tool.name] = tool
 
     # 按名称查找工具，不存在返回 None
     def get(self, name: str) -> BaseTool | None:
+        # invoke_tool 调到这里时，name 来自模型请求中的工具名。
+        # name="task_create" 就取回之前登记的同一个 TaskCreateTool；这里不会重新创建它。
+        # 返回后，invoke_tool 会调用这个对象的 invoke()，实际进入 task_create.py。
         return self._tools.get(name)
 
     # 返回所有工具的 Anthropic 格式 schema 列表
     def tool_schemas(self) -> list[dict[str, object]]:
+        # 发给模型的是名字、说明和参数格式；Python 工具对象仍保存在 Core 的 _tools 中。
         return [
             {
                 "name": tool.name,

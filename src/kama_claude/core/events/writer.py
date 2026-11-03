@@ -12,8 +12,10 @@ logger = logging.getLogger(__name__)
 
 
 class EventWriter:
-    def __init__(self, path: Path) -> None:
+    # 保存事件文件路径和可选的运行过滤条件，防止并发任务互相写入事件
+    def __init__(self, path: Path, *, run_id: str | None = None) -> None:
         self._path = path
+        self._run_id = run_id
         self._file: IO[str] | None = None
         self._bus: EventBus | None = None
 
@@ -34,6 +36,8 @@ class EventWriter:
 
     # 将事件序列化为 JSON 行并写入文件，写入失败时记录日志但不抛出异常
     async def handle(self, event: BaseModel) -> None:
+        if self._run_id is not None and getattr(event, "run_id", None) != self._run_id:
+            return
         if self._file is None:
             return
         try:
