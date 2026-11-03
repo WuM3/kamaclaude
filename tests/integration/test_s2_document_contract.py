@@ -8,7 +8,6 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from textual.widgets import Input
 
 from kama_claude.core.bus.events import (
     LlmTokenEvent,
@@ -25,7 +24,7 @@ from kama_claude.core.ipc.client import SocketClient
 from kama_claude.core.ipc.replay import EventReplay
 from kama_claude.core.ipc.server import SocketServer
 from kama_claude.core.llm.types import LlmResponse
-from kama_claude.tui.app import KamaTuiApp, LLMStreamBlock
+from kama_claude.tui.app import ChatTextArea, KamaTuiApp, LLMStreamBlock
 
 
 # 构造可以捕获完整通知帧的连接替身
@@ -146,6 +145,7 @@ class EndProvider:
         run_id: str,
         *,
         step: int = 0,
+        system: str | None = None,
     ) -> LlmResponse:
         await bus.publish(LlmTokenEvent(run_id=run_id, token="done [literal]", ts="now"))
         return LlmResponse(stop_reason="end_turn", text="done [literal]")
@@ -161,6 +161,7 @@ async def runtime(
     from kama_claude.core import runner
 
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("KAMA_SESSIONS_DIR", str(tmp_path / "sessions"))
     monkeypatch.setattr(runner, "AnthropicProvider", lambda model: EndProvider())
     core = CoreApp()
     core._config = KamaConfig(port=free_port)
@@ -168,6 +169,10 @@ async def runtime(
     server.register("core.ping", core._ping_handler)
     server.register("agent.run", core._agent_run_handler)
     server.register("event.subscribe", core._subscribe_handler)
+    server.register("session.create", core._session_create_handler)
+    server.register("session.send_message", core._session_send_handler)
+    server.register("session.get_history", core._session_history_handler)
+    server.register("session.close", core._session_close_handler)
     await server.start()
     try:
         yield core, free_port
@@ -191,8 +196,8 @@ async def test_tui_goal_input_submits_over_ipc(runtime: tuple[CoreApp, int]) -> 
             if app._client is not None:
                 break
         assert app._client is not None
-        goal = app.query_one("#goal", Input)
-        goal.value = "Finish this task."
+        goal = app.query_one("#prompt", ChatTextArea)
+        goal.text = "Finish this task."
         goal.focus()
         await pilot.press("enter")
         for _ in range(100):
@@ -201,8 +206,8 @@ async def test_tui_goal_input_submits_over_ipc(runtime: tuple[CoreApp, int]) -> 
                 if app._last_run_id in app._last_sequences:
                     break
         assert core._current_run_task is not None
-        assert core._current_run_task.result().status == "success"
-        assert goal.value == ""
+        assert core._current_run_task.result() == app._last_run_id
+        assert goal.text == ""
         assert app._last_run_id is not None
         assert app._last_sequences[app._last_run_id] >= 5
 
@@ -277,6 +282,7 @@ async def test_concurrent_runs_have_isolated_events(
         async def chat(
             self, messages: list[dict[str, object]], tool_schemas: list[dict[str, object]],
             bus: EventBus, run_id: str, *, step: int = 0,
+            system: str | None = None,
         ) -> LlmResponse:
             entered.put_nowait(run_id)
             await release.wait()
@@ -295,12 +301,12 @@ async def test_concurrent_runs_have_isolated_events(
         tasks = list(core._running_runs)
         assert len(tasks) == 2
         release.set()
-        contexts = await asyncio.wait_for(asyncio.gather(*tasks), 2)
-        assert all(context.status == "success" for context in contexts)
+        completed = await asyncio.wait_for(asyncio.gather(*tasks), 2)
+        assert set(completed) == run_ids
         for run_id in run_ids:
             events = [
                 json.loads(line)
-                for line in (Path("runs") / run_id / "events.jsonl")
+                for line in next(Path("sessions").glob(f"*/runs/{run_id}/events.jsonl"))
                 .read_text(encoding="utf-8").splitlines()
             ]
             assert {event["run_id"] for event in events} == {run_id}
@@ -334,6 +340,7 @@ async def test_run_outlives_submitting_client(
             run_id: str,
             *,
             step: int = 0,
+            system: str | None = None,
         ) -> LlmResponse:
             entered.set()
             await release.wait()
@@ -353,14 +360,14 @@ async def test_run_outlives_submitting_client(
     loops = [asyncio.create_task(client.run_event_loop()) for client in (observer, submitter)]
     try:
         await observer.send_command("event.subscribe", {"topics": ["run.*"]})
-        await submitter.send_command("agent.run", {"goal": "continue after disconnect"})
+        result = await submitter.send_command("agent.run", {"goal": "continue after disconnect"})
         await asyncio.wait_for(entered.wait(), 2)
         await submitter.close()
         assert core._current_run_task is not None and not core._current_run_task.done()
         assert (await observer.send_command("core.ping", {"client": "observer"}))["uptime_ms"] >= 0
         release.set()
         await asyncio.wait_for(finished.wait(), 2)
-        assert core._current_run_task.result().status == "success"
+        assert core._current_run_task.result() == result["run_id"]
     finally:
         release.set()
         await observer.close()

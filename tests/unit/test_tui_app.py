@@ -8,7 +8,13 @@ from rich.text import Text
 from textual.widget import Widget
 from textual.widgets import Static
 
-from kama_claude.tui.app import KamaTuiApp, LLMStreamBlock, ToolCallBlock, _preview
+from kama_claude.tui.app import (
+    KamaTuiApp,
+    LLMStreamBlock,
+    ToolCallBlock,
+    _param_summary,
+    _preview,
+)
 
 
 # 功能：验证 _preview 超出长度时截断并追加省略号
@@ -16,6 +22,14 @@ from kama_claude.tui.app import KamaTuiApp, LLMStreamBlock, ToolCallBlock, _prev
 def test_preview_truncates() -> None:
     assert _preview("abcde", 3) == "abc…"
     assert _preview("ab", 5) == "ab"
+
+
+# 功能：验证工具参数摘要优先展示工具最关键字段
+# 设计：覆盖 read_file/bash/note_save 三类常见工具，避免工具块摘要退化成整段 JSON
+def test_param_summary_prefers_key_fields() -> None:
+    assert _param_summary("read_file", {"path": "README.md"}) == "path='README.md'"
+    assert _param_summary("bash", {"command": "echo hi", "timeout": 1}) == "command='echo hi'"
+    assert _param_summary("note_save", {"content": "Python 3.12"}) == "content='Python 3.12'"
 
 
 # 功能：验证 llm.token 事件累积到 LLMStreamBlock，不连续 token 各自新开一块
@@ -34,8 +48,17 @@ def test_llm_tokens_accumulate_in_block() -> None:
     assert appended[0]._text == "Hello world"  # type: ignore[attr-defined]
 
 
+# 功能：验证 LLMStreamBlock 结束时会把累积文本渲染为 Rich Markdown
+# 设计：直接调用 finalize_markdown，断言 renderable 类型，覆盖 Markdown polish 的核心行为
+def test_llm_block_finalize_renders_markdown() -> None:
+    block = LLMStreamBlock()
+    block.append_token("## Title\n\n- one\n\n```python\nprint('hi')\n```")
+    block.finalize_markdown()
+    assert isinstance(block.content, Markdown)
+
+
 # 功能：验证非 token 事件后 _current_llm 被重置，下一个 token 开启新块
-# 设计：插入 step.started 中断流，验证之后的 llm.token 创建新 LLMStreamBlock
+# 设计：插入 step.started 中断流，验证之前的 block 被 finalize，之后的 llm.token 创建新 LLMStreamBlock
 def test_llm_block_resets_after_non_token_event() -> None:
     app = KamaTuiApp("127.0.0.1", 9999)
     appended: list[Widget] = []
@@ -47,6 +70,7 @@ def test_llm_block_resets_after_non_token_event() -> None:
 
     llm_blocks = [w for w in appended if isinstance(w, LLMStreamBlock)]
     assert len(llm_blocks) == 2
+    assert llm_blocks[0]._finalized  # type: ignore[attr-defined]
 
 
 # 功能：验证 run.started 事件追加 Static widget 且包含 run_id 和 goal
@@ -130,6 +154,53 @@ def test_tool_call_started_and_finished() -> None:
     assert block._output == "hi"  # type: ignore[attr-defined]
 
 
+# 功能：验证 note_save 成功完成时工具块摘要显示 remembered
+# 设计：直接操作 ToolCallBlock，覆盖 note_save 的特殊低噪声展示策略
+def test_note_save_tool_block_shows_remembered() -> None:
+    block = ToolCallBlock("note_save", {"content": "Python 3.12"})
+    block.set_result("saved", 3)
+    assert "remembered" in block._summary()  # type: ignore[attr-defined]
+
+
+# 功能：验证提交用户输入时会追加 user turn，并进入 busy 状态
+# 设计：用 fake client 替代 SocketClient，直接调用 on_chat_text_area_submitted，
+#       覆盖 TextArea 清空内容 + 设置 busy 占位符的核心状态迁移
+async def test_input_submit_appends_user_turn_and_disables_prompt() -> None:
+    class _FakeArea:
+        def __init__(self) -> None:
+            self.disabled = False
+            self.border_title = ""
+            self.text = "hello"
+
+    class _FakeEvent:
+        def __init__(self, area: _FakeArea) -> None:
+            self.value = area.text
+            self.text_area = area
+
+    class _FakeClient:
+        async def send_command(self, method: str, params: dict) -> dict:
+            return {"run_id": "run-1"}
+
+    app = KamaTuiApp("127.0.0.1", 9999)
+    appended: list[Widget] = []
+    app._append = lambda w: appended.append(w)  # type: ignore[method-assign]
+    app._update_header = lambda state: None  # type: ignore[method-assign]
+    app._client = _FakeClient()  # type: ignore[assignment]
+    app._session_id = "sess-1"
+
+    area = _FakeArea()
+    event = _FakeEvent(area)
+    await app.on_chat_text_area_submitted(event)  # type: ignore[arg-type]
+    assert app._send_task is not None
+    await app._send_task
+
+    assert app._busy  # type: ignore[attr-defined]
+    assert area.disabled
+    assert area.text == ""
+    assert "agent is working" in area.border_title.lower()
+    assert appended[0].content == "[bold]>[/bold] hello"
+
+
 # 功能：验证未知事件类型不抛异常也不追加任何 widget
 # 设计：发送 type 为 unknown 的事件，断言 appended 为空
 def test_unknown_event_silently_ignored() -> None:
@@ -139,6 +210,23 @@ def test_unknown_event_silently_ignored() -> None:
 
     app._handle_event({"type": "some.unknown.type", "run_id": "r", "ts": "t"})
     assert appended == []
+
+
+# 功能：其他会话进入等待状态时，不会解除当前会话的 busy 状态
+# 设计：挂载真实输入框并交错两条 session 事件，验证忙碌状态和输入可用性均按 session_id 隔离
+async def test_other_session_does_not_unlock_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
+    app = KamaTuiApp("127.0.0.1", 9999)
+    monkeypatch.setattr(app, "_socket_loop", AsyncMock())
+    async with app.run_test():
+        app._client = Mock()
+        app._session_id = "mine"
+        app._busy = True
+        prompt = app._prompt()
+        assert prompt is not None and prompt.disabled
+        app._handle_event({"type": "session.waiting_for_input", "session_id": "another"})
+        assert app._busy and prompt.disabled
+        app._handle_event({"type": "session.waiting_for_input", "session_id": "mine"})
+        assert not app._busy and not prompt.disabled
 
 
 # 功能：流式阶段保留原始 Markdown 文本，完成后只渲染一次 Markdown

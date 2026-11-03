@@ -3,10 +3,11 @@ from __future__ import annotations
 import asyncio
 import datetime
 import logging
+import os
 import signal
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel
 
@@ -18,18 +19,30 @@ from kama_claude.core.bus.commands import (
     EventSubscribeResult,
     PingCommand,
     PongResult,
+    SessionCloseCommand,
+    SessionCloseResult,
+    SessionCreateCommand,
+    SessionCreateResult,
+    SessionGetHistoryCommand,
+    SessionGetHistoryResult,
+    SessionSendMessageCommand,
+    SessionSendMessageResult,
 )
 from kama_claude.core.bus.events import RunFinishedEvent
 from kama_claude.core.config import KamaConfig, get_config
-from kama_claude.core.context import ExecutionContext
 from kama_claude.core.events.bus import EventBus
 from kama_claude.core.ipc.broadcaster import IpcEventBroadcaster
+from kama_claude.core.ipc.protocol import HandlerError
 from kama_claude.core.ipc.replay import EventReplay
 from kama_claude.core.ipc.server import SocketServer, get_connection_writer
 from kama_claude.core.logging_setup import setup_logging
 from kama_claude.core.runs import events_file, new_run_id
+from kama_claude.core.session import SessionManager, SessionStore
 from kama_claude.core.trace.record import TraceRecord
 from kama_claude.core.trace.writer import TraceWriter
+
+if TYPE_CHECKING:
+    from kama_claude.core.runner import AgentRunner
 
 logger = logging.getLogger(__name__)
 
@@ -41,11 +54,41 @@ class CoreApp:
         self._bus = EventBus()
         self._broadcaster = IpcEventBroadcaster()
         self._bus.subscribe(self._broadcaster.handle)
-        self._current_run_task: asyncio.Task[ExecutionContext] | None = None
-        self._running_runs: set[asyncio.Task[ExecutionContext]] = set()
+        self._current_run_task: asyncio.Task[Any] | None = None
+        self._running_runs: set[asyncio.Task[Any]] = set()
         self._config: KamaConfig | None = None
         self._trace: TraceWriter | None = None
         self._maintenance_tasks: set[asyncio.Task[None]] = set()
+        self._sessions: SessionManager | None = None
+        self._sessions_root = Path(
+            os.environ.get("KAMA_SESSIONS_DIR", "~/.kama/sessions")
+        ).expanduser()
+
+    # 为每轮消息创建 Runner，继续使用同一个总线和 Trace
+    def _new_runner(self) -> AgentRunner:
+        from kama_claude.core.runner import AgentRunner
+
+        assert self._config is not None
+        return AgentRunner(self._config, bus=self._bus, trace=self._trace)
+
+    # 延迟创建会话管理器，兼容直接装配 Core 的现有测试和运行入口
+    def _session_manager(self) -> SessionManager:
+        if self._sessions is None:
+            self._sessions = SessionManager(
+                SessionStore(self._sessions_root), runner_factory=self._new_runner, bus=self._bus,
+            )
+        return self._sessions
+
+    # 托管会话运行并记录后台结果，客户端断线不会取消 Core 中的任务
+    def _start_session_run(self, sid: str, content: str) -> tuple[str, asyncio.Task[str]]:
+        run_id = new_run_id()
+        task = asyncio.create_task(
+            self._session_manager().send_message(sid, content, run_id=run_id)
+        )
+        self._current_run_task = task
+        self._running_runs.add(task)
+        task.add_done_callback(lambda done: self._report_run_result(run_id, done))
+        return run_id, task
 
     # 处理 core.ping 请求，返回服务版本、运行时长和接收时间
     async def _ping_handler(self, params: dict[str, Any]) -> PongResult:
@@ -59,24 +102,46 @@ class CoreApp:
 
     # 启动一次 agent run：立即返回 run_id，后台 task 执行 runner.run()
     async def _agent_run_handler(self, params: dict[str, Any]) -> AgentRunResult:
-        from kama_claude.core.runner import AgentRunner
-
         assert self._config is not None
         cmd = AgentRunCommand.model_validate(params)
 
-        run_id = new_run_id()
-        runner = AgentRunner(self._config, bus=self._bus, trace=self._trace)
-        self._current_run_task = asyncio.create_task(runner.run(cmd.goal, run_id=run_id))
-        self._running_runs.add(self._current_run_task)
-        self._current_run_task.add_done_callback(lambda task: self._report_run_result(run_id, task))
+        session = await self._session_manager().create(mode="one_shot", title=cmd.goal[:40])
+        run_id, _ = self._start_session_run(session.id, cmd.goal)
         return AgentRunResult(run_id=run_id)
 
+    # 创建聊天或单次运行会话，并返回会话标识
+    async def _session_create_handler(self, params: dict[str, Any]) -> SessionCreateResult:
+        cmd = SessionCreateCommand.model_validate(params)
+        session = await self._session_manager().create(mode=cmd.mode, title=cmd.title)
+        return SessionCreateResult(session_id=session.id, status=session.status)
+
+    # 托管一轮会话消息，等待运行完成后返回本轮编号
+    async def _session_send_handler(self, params: dict[str, Any]) -> SessionSendMessageResult:
+        cmd = SessionSendMessageCommand.model_validate(params)
+        run_id, task = self._start_session_run(cmd.session_id, cmd.content)
+        await asyncio.shield(task)
+        return SessionSendMessageResult(run_id=run_id)
+
+    # 返回会话中可直接发送给模型的消息历史
+    async def _session_history_handler(self, params: dict[str, Any]) -> SessionGetHistoryResult:
+        cmd = SessionGetHistoryCommand.model_validate(params)
+        messages = await self._session_manager().get_history(cmd.session_id)
+        return SessionGetHistoryResult(messages=messages)
+
+    # 关闭空闲会话；正在运行的会话保留结构化 busy 错误
+    async def _session_close_handler(self, params: dict[str, Any]) -> SessionCloseResult:
+        cmd = SessionCloseCommand.model_validate(params)
+        await self._session_manager().close(cmd.session_id)
+        return SessionCloseResult(status="closed")
+
     # 读取后台任务结果；初始化等未预期异常也广播失败，避免客户端等待失联任务
-    def _report_run_result(self, run_id: str, task: asyncio.Task[ExecutionContext]) -> None:
+    def _report_run_result(self, run_id: str, task: asyncio.Task[Any]) -> None:
         self._running_runs.discard(task)
         try:
             task.result()
         except asyncio.CancelledError:
+            pass
+        except HandlerError:
             pass
         except Exception:
             logger.exception("Background agent run failed")
@@ -125,7 +190,7 @@ class CoreApp:
         if cmd.replay_from_run is not None:
             try:
                 replayed_count, high_watermark = await EventReplay(
-                    events_file(cmd.replay_from_run)
+                    self._events_path(cmd.replay_from_run)
                 ).send(
                     writer,
                     self._broadcaster,
@@ -147,12 +212,19 @@ class CoreApp:
         writer: asyncio.StreamWriter,
         topics: list[str],
     ) -> int:
-        count, _ = await EventReplay(events_file(run_id)).send(
+        count, _ = await EventReplay(self._events_path(run_id)).send(
             writer,
             self._broadcaster,
             topics,
         )
         return count
+
+    # 同时支持旧 runs 目录和 S4 会话目录中的事件回放
+    def _events_path(self, run_id: str) -> Path:
+        path = events_file(run_id)
+        if path.exists():
+            return path
+        return next(self._sessions_root.glob(f"*/runs/{run_id}/events.jsonl"), path)
 
     # 启动守护进程：加载配置、初始化日志、启动 TCP 服务器，并等待退出信号
     async def run(self) -> None:
@@ -177,6 +249,10 @@ class CoreApp:
         server.register("core.ping", self._ping_handler)
         server.register("agent.run", self._agent_run_handler)
         server.register("event.subscribe", self._subscribe_handler)
+        server.register("session.create", self._session_create_handler)
+        server.register("session.send_message", self._session_send_handler)
+        server.register("session.get_history", self._session_history_handler)
+        server.register("session.close", self._session_close_handler)
 
         try:
             addr = await server.start()

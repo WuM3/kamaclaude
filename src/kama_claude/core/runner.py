@@ -15,10 +15,13 @@ from kama_claude.core.llm.base import LLMProvider
 from kama_claude.core.llm.provider import AnthropicProvider
 from kama_claude.core.loop import AgentLoop
 from kama_claude.core.runs import RUNS_DIR, new_run_id
+from kama_claude.core.session.model import Session
+from kama_claude.core.session.store import SessionStore
 from kama_claude.core.task.manager import TaskManager
 from kama_claude.core.tools.builtin import (
     BashTool,
     ListDirTool,
+    NoteSaveTool,
     ReadFileTool,
     TaskCreateTool,
     TaskGetTool,
@@ -64,7 +67,10 @@ class AgentRunner:
         self._trace = trace
 
     # 注册八种内置工具；同一次运行的任务工具共享 TaskManager
-    def _build_registry(self, task_manager: TaskManager) -> ToolRegistry:
+    def _build_registry(
+        self, task_manager: TaskManager, *, session: Session | None = None,
+        store: SessionStore | None = None, run_id: str | None = None,
+    ) -> ToolRegistry:
         # 这里发生在 Loop 开始之前：先创建工具对象，再登记“工具名 -> 对象”。
         # task_manager 来自下面 run() 创建的本次运行目录，四个任务工具共享它。
         registry = ToolRegistry()
@@ -78,17 +84,31 @@ class AgentRunner:
         registry.register(TaskUpdateTool(task_manager))
         registry.register(TaskListTool(task_manager))
         registry.register(TaskGetTool(task_manager))
+        if session is not None and store is not None and run_id is not None:
+            registry.register(NoteSaveTool(store, session.id, run_id))
         return registry
 
     # 返回 S3 的最终文字摘要，同时保留 run 返回完整上下文的既有接口
-    async def run_and_capture(self, goal: str, *, run_id: str | None = None) -> RunOutcome:
-        context = await self.run(goal, run_id=run_id)
+    async def run_and_capture(
+        self, goal: str, *, run_id: str | None = None,
+        session: Session | None = None, store: SessionStore | None = None,
+    ) -> RunOutcome:
+        context = await self.run(goal, run_id=run_id, session=session, store=store)
         return RunOutcome(status=context.status, result=context.result, reason=context.reason)
 
     # 执行一次 Agent 任务，复用可选的事件总线和运行编号，并保证结束事件落盘
-    async def run(self, goal: str, *, run_id: str | None = None) -> ExecutionContext:
+    async def run(
+        self, goal: str, *, run_id: str | None = None,
+        session: Session | None = None, store: SessionStore | None = None,
+    ) -> ExecutionContext:
         run_id = run_id or new_run_id()
-        run_path = self._runs_dir / run_id
+        if session is not None and store is not None:
+            run_path = store.runs_dir(session.id) / run_id
+            history = store.read_messages(session.id)
+            notes = store.read_notes(session.id)
+        else:
+            run_path = self._runs_dir / run_id
+            history, notes = [], ""
         run_path.mkdir(parents=True, exist_ok=True)
 
         bus = self._bus if self._bus is not None else EventBus()
@@ -99,7 +119,10 @@ class AgentRunner:
             run_id=run_id,
             goal=goal,
             max_steps=self._config.agent.max_steps,
+            prefill_messages=history,
+            session_notes=notes,
         )
+        prefill_len = len(history)
 
         async with EventWriter(run_path / "events.jsonl", run_id=run_id) as writer:
             writer.subscribe(bus)
@@ -116,10 +139,13 @@ class AgentRunner:
                         self._trace,
                         include_payload=self._config.trace.include_llm_payload,
                     )
-                # TaskManager(run_path / ".tasks")创建本次 Run 的任务管理器，再传给 _build_registry 中的任务工具。
+                # 创建本次 Run 的任务管理器，再交给 _build_registry 中的任务工具。
                 # 例如 run_path=runs/r1，则任务卡由它保存到 runs/r1/.tasks/。
                 # 接着把登记好工具的 registry 交给 Loop，后面才能按名字取回工具对象。
-                registry = self._build_registry(TaskManager(run_path / ".tasks"))
+                registry = self._build_registry(
+                    TaskManager(run_path / ".tasks"),
+                    session=session, store=store, run_id=run_id,
+                )
                 loop = AgentLoop(provider, registry, bus)
                 # 把注册表交给 AgentLoop，后续每轮按工具名称取出已有对象调用。
 
@@ -146,6 +172,8 @@ class AgentRunner:
                     )
                 )
 
+        if session is not None and store is not None:
+            store.append_messages(session.id, context.messages[prefill_len:], run_id=run_id)
         if cancelled:
             raise asyncio.CancelledError()
         return context
