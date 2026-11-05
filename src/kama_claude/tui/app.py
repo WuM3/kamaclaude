@@ -6,14 +6,18 @@ from typing import Any
 
 from rich.markdown import Markdown
 from rich.markup import escape
+from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import VerticalScroll
+from textual.css.query import NoMatches
+from textual.message import Message
 from textual.widget import Widget
-from textual.widgets import Input, Label, Static
+from textual.widgets import Label, Static, TextArea
 
 from kama_claude.core.config import KamaConfig
 from kama_claude.core.ipc.client import IpcError, SocketClient
+from kama_claude.core.session.manager import SESSION_BUSY, SESSION_NOT_FOUND
 
 
 # 为折叠摘要截取指定长度的文字
@@ -23,7 +27,19 @@ def _preview(s: str, n: int) -> str:
 
 # 将工具参数格式化为保留中文的 JSON
 def _params_str(params: dict[str, Any]) -> str:
-    return json.dumps(params, ensure_ascii=False)
+    return json.dumps(params, ensure_ascii=False, indent=2)
+
+
+# 从工具参数中提取适合悬浮提示的关键字段
+def _param_summary(tool_name: str, params: dict[str, Any], max_len: int = 72) -> str:
+    keys_by_tool = {
+        "read_file": ("path",), "write_file": ("path",),
+        "list_dir": ("path", "max_depth"), "bash": ("command",), "note_save": ("content",),
+    }
+    parts = [f"{key}={params[key]!r}" for key in keys_by_tool.get(tool_name, ()) if key in params]
+    if not parts:
+        parts = [f"{key}={value!r}" for key, value in list(params.items())[:2]]
+    return _preview(", ".join(parts), max_len)
 
 
 class LLMStreamBlock(Static):
@@ -47,6 +63,15 @@ class LLMStreamBlock(Static):
             self._finished = True
             self.update(Markdown(self._text))
 
+    @property
+    # 返回兼容 S4 命名的流式渲染完成状态
+    def _finalized(self) -> bool:
+        return self._finished
+
+    # 复用现有的单次 Markdown 收尾，兼容 S4 的界面调用名称
+    def finalize_markdown(self) -> None:
+        self.finish()
+
 
 class ToolCallBlock(Widget):
 
@@ -66,6 +91,7 @@ class ToolCallBlock(Widget):
         self._elapsed_ms = 0
         self._is_error = False
         self._finished = False
+        self.tooltip = escape(_param_summary(tool_name, params))
 
     # 创建工具摘要与可展开的详情区域
     def compose(self) -> ComposeResult:
@@ -79,6 +105,8 @@ class ToolCallBlock(Widget):
             color, icon, status = (
                 ("red", "✗", "failed") if self._is_error else ("green", "✓", "done")
             )
+            if self._tool_name == "note_save" and not self._is_error:
+                status = "remembered"
             return (
                 f"  [{color}]{icon}[/{color}] [bold]{name}[/bold]  "
                 f"[{color}]{status}[/{color}]  [dim]{self._elapsed_ms}ms  ▸ click to expand[/dim]"
@@ -110,11 +138,44 @@ class ToolCallBlock(Widget):
             self.add_class("expanded")
 
 
+class ChatTextArea(TextArea):
+    DEFAULT_CSS = """
+    ChatTextArea {
+        height: auto; min-height: 3; max-height: 12;
+        border: round $surface-lighten-2; padding: 0 1; margin: 1 2;
+    }
+    ChatTextArea:focus { border: round $accent; }
+    """
+
+    class Submitted(Message):
+        # 保存提交文本和输入框，供 App 清空内容并控制忙碌状态
+        def __init__(self, area: ChatTextArea) -> None:
+            self.text_area = area
+            # 提交时保存文本值，之后 App 清空输入框也不会丢掉本次发送内容。
+            self.value = area.text
+            super().__init__()
+
+    # Enter 提交，Shift/Alt+Enter 或 Ctrl+J 换行，其他按键沿用 TextArea 行为
+    async def _on_key(self, event: events.Key) -> None:
+        if event.key == "enter":
+            event.stop()
+            event.prevent_default()
+            if self.text.strip() and not self.read_only and not self.disabled:
+                self.post_message(self.Submitted(self))
+            return
+        if event.key in ("alt+enter", "shift+enter", "ctrl+j", "super+enter"):
+            event.stop()
+            event.prevent_default()
+            if not self.read_only and not self.disabled:
+                self.insert("\n")
+            return
+        await super()._on_key(event)
+
+
 class KamaTuiApp(App[None]):
 
     TITLE = "KamaClaude"
     BINDINGS = [
-        Binding("q", "quit", "quit"),
         Binding("ctrl+q", "quit", "quit"),
     ]
     RECONNECT_DELAY = 2.0
@@ -129,7 +190,7 @@ class KamaTuiApp(App[None]):
     #log-view {
         height: 1fr;
     }
-    #goal { dock: bottom; }
+    Static.user-turn { padding: 1 2 0 2; }
     Static.run-header { color: cyan; padding: 1 2 0 2; }
     Static.step-divider { color: $text-muted; padding: 0 2; }
     Static.run-ok { color: green; padding: 0 2 1 2; }
@@ -151,40 +212,117 @@ class KamaTuiApp(App[None]):
         self._pending_tool_blocks: dict[tuple[str, str], ToolCallBlock] = {}
         self._last_sequences: dict[str, int] = {}
         self._last_run_id = replay_run_id
+        self._session_id: str | None = None
+        self._session_closed = False
+        self._active_run_id: str | None = None
+        self._busy = False
+        self._send_task: asyncio.Task[None] | None = None
 
     # 创建连接状态、终端滚动区和目标输入框
     def compose(self) -> ComposeResult:
         yield Label("[bold]KamaClaude[/bold]  [dim]connecting...[/dim]", id="header")
         yield VerticalScroll(id="log-view")
-        yield Input(placeholder="输入目标后按 Enter，Ctrl+Q 退出", id="goal", disabled=True)
+        yield ChatTextArea(id="prompt", show_line_numbers=False, disabled=True, read_only=True)
 
     # 挂载界面后启动后台连接任务
     def on_mount(self) -> None:
         self.run_worker(self._socket_loop(), exclusive=True, name="socket")
+        prompt = self._prompt()
+        if prompt is not None:
+            prompt.border_title = "connecting..."
 
-    # 提交输入目标，服务端确认接收后清空输入框
-    async def on_input_submitted(self, event: Input.Submitted) -> None:
-        if await self.submit_goal(event.value) is not None:
-            event.input.value = ""
-
-    # 通过现有连接提交运行目标，错误直接显示在终端区域
-    async def submit_goal(self, goal: str) -> str | None:
-        goal = goal.strip()
-        if not goal:
-            return None
-        if self._client is None:
-            self._append(Static("[red]Core 尚未连接[/red]", classes="log-line"))
-            return None
+    # 安全获取多行输入框，未挂载的组件测试可以跳过界面操作
+    def _prompt(self) -> ChatTextArea | None:
         try:
-            result = await self._client.send_command("agent.run", {"goal": goal})
-            return str(result["run_id"])
-        except (IpcError, OSError, TimeoutError) as exc:
-            self._append(Static(f"[red]任务提交失败：{escape(str(exc))}[/red]", classes="log-line"))
+            return self.query_one("#prompt", ChatTextArea)
+        except NoMatches:
             return None
+
+    # 按当前连接、会话和运行状态刷新标题
+    def _update_header(self, state: str) -> None:
+        try:
+            header = self.query_one("#header", Label)
+        except NoMatches:
+            return
+        session = escape(self._session_id or "")
+        header.update(
+            f"[bold]KamaClaude[/bold]  {self._host}:{self._port}  [dim]{session}[/dim]  {state}"
+        )
+
+    # 刷新输入状态；后台运行期间保留 Ctrl+Q 的界面响应
+    def _refresh_prompt(self) -> None:
+        prompt = self._prompt()
+        if prompt is not None and prompt.is_attached:
+            prompt.disabled = self._client is None or self._busy or self._session_closed
+            prompt.read_only = prompt.disabled
+            prompt.border_title = (
+                "session closed" if self._session_closed
+                else "disconnected, retrying..." if self._client is None
+                else "agent is working..." if self._busy
+                else "输入消息 — Enter 发送，Shift/Alt+Enter 换行，Ctrl+Q 退出"
+            )
+            if not prompt.disabled:
+                prompt.focus()
+        self._update_header(
+            "closed" if self._session_closed else "disconnected" if self._client is None
+            else "running" if self._busy else "ready"
+        )
+
+    # 提交一轮聊天并立即返回消息循环，模型运行期间仍可处理键盘事件
+    async def on_chat_text_area_submitted(self, event: ChatTextArea.Submitted) -> None:
+        content = event.value.strip()
+        if not content:
+            return
+        if self._client is None or self._session_id is None or self._busy or self._session_closed:
+            self._append(Static("[yellow]agent busy or disconnected[/yellow]", classes="log-line"))
+            return
+        self._busy = True
+        event.text_area.text = ""
+        event.text_area.disabled = True
+        event.text_area.read_only = True
+        event.text_area.border_title = "agent is working..."
+        self._append(Static(f"[bold]>[/bold] {escape(content)}", classes="user-turn"))
+        self._update_header("running")
+        # 单独安排一个等待 RPC 的协程，让当前界面处理函数尽快返回，继续响应按键。
+        # 它与 Core 中实际处理 Run 的 Task 分属两个 Python 进程。
+        self._send_task = asyncio.create_task(
+            self._send_message(content, self._client, self._session_id)
+        )
+
+    # 等待同步会话 RPC 的结果，断线或协议错误时解除当前请求的忙碌状态
+    async def _send_message(self, content: str, client: SocketClient, session_id: str) -> None:
+        try:
+            # RPC 会等整轮 Run 结束；同一条连接上的 run_event_loop 仍接收 event.push 进度。
+            await client.send_command(
+                "session.send_message", {"session_id": session_id, "content": content},
+            )
+        except (IpcError, OSError, TimeoutError, RuntimeError) as exc:
+            if asyncio.current_task() is self._send_task:
+                # busy 表示后端仍在执行；继续等该会话的 waiting_for_input 事件。
+                self._busy = isinstance(exc, IpcError) and exc.code == SESSION_BUSY
+                self._refresh_prompt()
+                if self._prompt() is not None:
+                    self._append(Static(f"[red]send error: {escape(str(exc))}[/red]"))
+
+    # 空闲时尽力关闭会话，运行中退出界面时让任务继续由 Core 托管
+    async def action_quit(self) -> None:
+        if self._client is not None and self._session_id is not None and not self._busy:
+            try:
+                await asyncio.wait_for(
+                    self._client.send_command("session.close", {"session_id": self._session_id}), 1,
+                )
+            except (IpcError, OSError, TimeoutError, RuntimeError):
+                pass
+        self.exit()
 
     # 向日志视图追加一个 widget 并滚动到底部
     def _append(self, widget: Widget) -> None:
-        log_view = self.query_one("#log-view", VerticalScroll)
+        try:
+            log_view = self.query_one("#log-view", VerticalScroll)
+        except NoMatches:
+            return
+        if not log_view.is_attached:
+            return
         log_view.mount(widget)
         log_view.scroll_end(animate=False)
 
@@ -200,10 +338,11 @@ class KamaTuiApp(App[None]):
     # 管理 SocketClient 生命周期：连接、订阅事件、断线重连
     async def _socket_loop(self) -> None:
         header = self.query_one("#header", Label)
-        goal_input = self.query_one("#goal", Input)
 
         while True:
-            client = SocketClient(self._host, self._port, last_sequences=self._last_sequences)
+            client = SocketClient(
+                self._host, self._port, last_sequences=self._last_sequences, request_timeout=None,
+            )
             self._client = None
             try:
                 await client.connect()
@@ -233,19 +372,49 @@ class KamaTuiApp(App[None]):
                     "topics": ["run.*", "step.*", "tool.*", "llm.token", "llm.usage", "log.*"],
                     "scope": "global",
                 }
+                params["topics"].append("session.*")
                 if self._last_run_id is not None:
                     params["replay_from_run"] = self._last_run_id
                     params["after_seq"] = self._last_sequences.get(self._last_run_id, 0)
                 await client.send_command("event.subscribe", params)
+                if self._session_id is not None:
+                    try:
+                        # 这里主要用返回的 status 同步输入状态，不是把返回的旧消息重新画到界面。
+                        history = await client.send_command(
+                            "session.get_history", {"session_id": self._session_id},
+                        )
+                        # session 事件不会写入单轮回放文件，重连后读取当前状态补齐。
+                        self._busy = history["status"] == "running"
+                        self._session_closed = history["status"] == "closed"
+                        if not self._busy:
+                            self._active_run_id = None
+                    except IpcError as exc:
+                        if exc.code != SESSION_NOT_FOUND:
+                            raise
+                        self._session_id = None
+                        self._session_closed = False
+                        self._busy = False
+                        self._active_run_id = None
+                if self._session_id is None:
+                    created = await client.send_command("session.create", {"mode": "chat"})
+                    self._session_id = str(created["session_id"])
+                    self._session_closed = False
                 self._client = client
-                goal_input.disabled = False
+                self._refresh_prompt()
                 await loop_task
             except (IpcError, OSError, TimeoutError) as exc:
                 header.update(
                     f"[bold]KamaClaude[/bold]  [red]subscribe error: {escape(str(exc))}[/red]"
                 )
             finally:
-                goal_input.disabled = True
+                prompt = self._prompt()
+                if prompt is not None:
+                    prompt.disabled = True
+                    prompt.read_only = True
+                    prompt.border_title = "disconnected, retrying..."
+                if self._send_task is not None and not self._send_task.done():
+                    self._send_task.cancel()
+                    await asyncio.gather(self._send_task, return_exceptions=True)
                 self._last_sequences.update(client.last_sequences)
                 if not loop_task.done():
                     loop_task.cancel()
@@ -260,6 +429,30 @@ class KamaTuiApp(App[None]):
     def _handle_event(self, event: dict[str, Any]) -> None:
         t = event.get("type", "")
         run_id = str(event.get("run_id", ""))
+
+        if t.startswith("session."):
+            if event.get("session_id") != self._session_id:
+                return
+            if t == "session.message_received" and isinstance(event.get("run_id"), str):
+                self._active_run_id = event["run_id"]
+                self._busy = True
+                self._refresh_prompt()
+            elif t == "session.waiting_for_input":
+                if (
+                    self._active_run_id is not None and event.get("last_run_id") is not None
+                    and event["last_run_id"] != self._active_run_id
+                ):
+                    return
+                self._busy = False
+                self._active_run_id = None
+                # 只有当前会话结束收尾，才开放下一条输入；run.finished 分支只展示结果。
+                self._refresh_prompt()
+            elif t == "session.closed":
+                self._busy = False
+                self._active_run_id = None
+                self._session_closed = True
+                self._refresh_prompt()
+            return
 
         if t == "llm.token":
             token = event.get("token", "")

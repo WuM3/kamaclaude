@@ -111,6 +111,40 @@ class LogLineEvent(SequencedEvent):
     ts: str
 
 
+class SessionCreatedEvent(ProtocolModel):
+    type: Literal["session.created"] = "session.created"
+    session_id: str
+    mode: str
+    ts: str
+
+
+class SessionMessageReceivedEvent(ProtocolModel):
+    type: Literal["session.message_received"] = "session.message_received"
+    session_id: str
+    content: str
+    run_id: str | None = None
+    ts: str
+
+
+class SessionWaitingForInputEvent(ProtocolModel):
+    type: Literal["session.waiting_for_input"] = "session.waiting_for_input"
+    session_id: str
+    last_run_id: str
+    ts: str
+
+
+class SessionResumedEvent(ProtocolModel):
+    type: Literal["session.resumed"] = "session.resumed"
+    session_id: str
+    ts: str
+
+
+class SessionClosedEvent(ProtocolModel):
+    type: Literal["session.closed"] = "session.closed"
+    session_id: str
+    ts: str
+
+
 # 根据 type 字段决定事件类型的判别联合
 Event = Annotated[
     CoreStartedEvent
@@ -124,6 +158,11 @@ Event = Annotated[
     | LlmTokenEvent
     | LlmUsageEvent
     | LlmModelSelectedEvent
-    | LogLineEvent,
+    | LogLineEvent
+    | SessionCreatedEvent
+    | SessionMessageReceivedEvent
+    | SessionWaitingForInputEvent
+    | SessionResumedEvent
+    | SessionClosedEvent,
     Discriminator("type"),
 ]

@@ -29,6 +29,7 @@ async def running_daemon(
     env["KAMA_LOG_FILE"] = ""
     env["KAMA_LOG_LEVEL"] = "WARNING"
     env["KAMA_TRACE_FILE"] = str(tmp_path / "trace.jsonl")
+    env["KAMA_SESSIONS_DIR"] = str(tmp_path / "sessions")
     # 常规 IPC 测试不使用用户密钥；真实 API 测试单独使用 integration 标记。
     env["ANTHROPIC_API_KEY"] = ""
     env["ANTHROPIC_AUTH_TOKEN"] = ""

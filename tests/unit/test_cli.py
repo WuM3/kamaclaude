@@ -23,6 +23,7 @@ async def ipc_core(
     from kama_claude.cli import main as cli_module
 
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("KAMA_SESSIONS_DIR", str(tmp_path / "sessions"))
     config = KamaConfig(port=free_port)
     config.logging.file = ""
     monkeypatch.setattr(cli_module, "get_config", lambda: config)
@@ -94,6 +95,7 @@ async def test_run_reads_file_and_persists_events(
             run_id: str,
             *,
             step: int = 0,
+            system: str | None = None,
         ) -> LlmResponse:
             self.calls += 1
             if self.calls == 1:
@@ -136,7 +138,7 @@ async def test_run_reads_file_and_persists_events(
     assert provider.calls == 2
     assert "[tool] read_file" in result.stdout
     assert "[run] success" in result.stdout
-    files = list((tmp_path / "runs").glob("*/events.jsonl"))
+    files = list((tmp_path / "sessions").glob("*/runs/*/events.jsonl"))
     assert len(files) == 1
     events = [json.loads(line) for line in files[0].read_text(encoding="utf-8").splitlines()]
     assert events[0]["type"] == "run.started"
@@ -164,6 +166,7 @@ async def test_failed_run_returns_nonzero_and_prints_reason(
             run_id: str,
             *,
             step: int = 0,
+            system: str | None = None,
         ) -> LlmResponse:
             raise RuntimeError("model unavailable")
 
@@ -173,7 +176,7 @@ async def test_failed_run_returns_nonzero_and_prints_reason(
 
     assert result.exit_code == 1
     assert "llm_error" in result.stdout
-    files = list((tmp_path / "runs").glob("*/events.jsonl"))
+    files = list((tmp_path / "sessions").glob("*/runs/*/events.jsonl"))
     events = [json.loads(line) for line in files[0].read_text(encoding="utf-8").splitlines()]
     assert [e["type"] for e in events] == [
         "run.started", "step.started", "step.finished", "run.finished",

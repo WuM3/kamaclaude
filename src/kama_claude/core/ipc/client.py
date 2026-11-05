@@ -21,7 +21,7 @@ class SocketClient:
         host: str,
         port: int,
         *,
-        request_timeout: float = 30.0,
+        request_timeout: float | None = 30.0,
         last_sequences: dict[str, int] | None = None,
     ) -> None:
         self._host, self._port = host, port

@@ -9,16 +9,34 @@ class ExecutionContext:
     run_id: str
     goal: str
     max_steps: int
+    prefill_messages: list[dict[str, Any]] = field(default_factory=list)
+    session_notes: str = ""
     messages: list[dict[str, Any]] = field(default_factory=list)
     step: int = 0
     status: str = "running"  # "running" | "success" | "failed"
     reason: str | None = None
     result: str = ""
 
-    # 初始化时将 goal 作为第一条用户消息写入消息历史
+    # 初始化消息历史，优先使用 session 完整回放内容
     def __post_init__(self) -> None:
-        if not self.messages:
+        if self.prefill_messages:
+            # 会话历史已经含有本轮问题；复制每条消息的外层字典，不再追加 self.goal。
+            self.messages = [dict(m) for m in self.prefill_messages]
+        elif not self.messages:
             self.messages.append({"role": "user", "content": self.goal})
+
+    # 返回当前 run 的 system prompt，必要时注入 session notes
+    def system_prompt(self, base: str) -> str:
+        # 读 notes.md 的是 Runner；这里仅把本轮已读到的笔记拼成字符串交给 Provider。
+        # note_save 更新文件后不会自动改这个属性，最新笔记在下个 Run 启动时读入。
+        if not self.session_notes.strip():
+            return base
+        return (
+            base
+            + "\n\n## Session Notes\n"
+            + self.session_notes.strip()
+            + "\n\nRemember important durable facts by calling note_save."
+        )
 
     # 将 LLM 响应的 content blocks 追加为 assistant 消息
     def add_assistant_message(self, content: list[Any]) -> None:
@@ -28,6 +46,7 @@ class ExecutionContext:
     def add_tool_result(
         self, tool_use_id: str, content: str, is_error: bool = False
     ) -> None:
+        # API 要求工具结果放在 user 消息里；这里的 user 不是用户又在终端输入了一次。
         block: dict[str, Any] = {
             "type": "tool_result",
             "tool_use_id": tool_use_id,

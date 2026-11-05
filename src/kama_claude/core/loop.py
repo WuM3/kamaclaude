@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from datetime import UTC, datetime
+from typing import Any
 
 from kama_claude.core.bus.events import StepFinishedEvent, StepStartedEvent
 from kama_claude.core.context import ExecutionContext
 from kama_claude.core.events.bus import EventBus
-from kama_claude.core.llm.base import LLMProvider
+from kama_claude.core.llm.base import DEFAULT_SYSTEM_PROMPT, LLMProvider
 from kama_claude.core.tools.invocation import invoke_tool
 from kama_claude.core.tools.registry import ToolRegistry
 
@@ -25,10 +27,20 @@ class AgentLoop:
         provider: LLMProvider,
         registry: ToolRegistry,
         bus: EventBus,
+        *,
+        on_messages: Callable[[list[dict[str, Any]]], None] | None = None,
     ) -> None:
         self._provider = provider
         self._registry = registry
         self._bus = bus
+        self._on_messages = on_messages
+
+    # 在消息形成时写入会话；没有 Session 的 Runner 没有此回调。
+    def _persist_messages(self, messages: list[dict[str, Any]]) -> None:
+        if self._on_messages is not None and messages:
+            # 此函数来自 Runner 中的 partial，最终调用 SessionStore.append_messages。
+            # 只传本次新消息，不把已经恢复的旧历史重复写进 thread.jsonl。
+            self._on_messages(messages)
 
     # 驱动 plan→act→observe 循环直到上下文终止；CancelledError 向上传播
     async def run(self, context: ExecutionContext) -> None:
@@ -41,13 +53,16 @@ class AgentLoop:
             try:
                 # 等模型返回完整响应；等待网络时，事件循环仍可处理其他任务。
                 try:
+                    # _provider 来自 Runner：默认是真实 AnthropicProvider，启用 Trace 时
+                    # 外层是 TracingProvider，它再调用内部的真实 Provider。接口名不等于实现名。
                     response = await self._provider.chat(
                         messages=context.messages,
-                        # 返回所有工具的 Anthropic 格式 schema 列表
+                        # 发给模型的是工具的名字、说明和参数格式，Python 工具对象留在 Core。
                         tool_schemas=self._registry.tool_schemas(),
                         bus=self._bus,
                         run_id=context.run_id,
                         step=context.step,
+                        system=context.system_prompt(DEFAULT_SYSTEM_PROMPT),
                     )
                 except Exception as exc:
                     logger.error("LLM request failed: %s", exc)
@@ -65,21 +80,31 @@ class AgentLoop:
                         {"type": "tool_use", "id": tc.id, "name": tc.name, "input": tc.input}
                     )
                 context.add_assistant_message(blocks)
+                # 完整响应一返回就落盘；此时若有 tool_use，模型只是提出要求，还没有执行工具。
+                self._persist_messages([context.messages[-1]])
 
                 # 工具在本进程执行；错误也作为结果写回，让模型有机会调整策略。
                 if response.stop_reason == "tool_use":
-                    for tc in response.tool_calls:
-                        # tc 是模型提出的工具请求数据。例如 name="task_create"，
-                        # input={"subject": "读取样例数字"}；模型此时只提出了要求。
-                        # 把请求和 Runner 准备好的工具名录交给 invoke_tool，进入 invocation.py。
-                        # 校验参数、限时调用工具并发布事件；普通工具错误转为结果，取消继续传播。
-                        result = await invoke_tool(
-                            self._registry, tc, self._bus, context.run_id
-                        )
-                        # 工具完成后返回到这里；result 是 ToolResult，content 是结果文字。
-                        # task_create 成功时，content 是任务 JSON 字符串，含新任务的编号。
-                        # 将它与 tc.id 对上并追加到 messages，下一轮模型才知道创建结果。
-                        context.add_tool_result(tc.id, result.content, is_error=result.is_error)
+                    # 记住工具结果从 messages 的哪个位置开始，后面只写这段新增消息。
+                    result_start = len(context.messages)
+                    try:
+                        # 同一响应里的工具依次 await 执行，中间不会再次调用模型。
+                        for tc in response.tool_calls:
+                            # tc 是模型提出的工具请求数据。例如 name="task_create"，
+                            # input={"subject": "读取样例数字"}；模型此时只提出了要求。
+                            # 把请求和 Runner 准备好的工具名录交给 invoke_tool，进入 invocation.py。
+                            # 校验参数、限时调用工具并发布事件；普通工具错误转为结果，取消继续传播。
+                            result = await invoke_tool(
+                                self._registry, tc, self._bus, context.run_id
+                            )
+                            # 工具完成后返回到这里；result 是 ToolResult，content 是结果文字。
+                            # task_create 成功时，content 是任务 JSON 字符串，含新任务的编号。
+                            # 将它与 tc.id 对上并追加到 messages，下一轮模型才知道创建结果。
+                            context.add_tool_result(tc.id, result.content, is_error=result.is_error)
+                    finally:
+                        # 同一步的多个结果仍是一条 user 消息。取消时也保存已完成的结果；
+                        # 下次恢复由 Store 跳过未完整配对的工具交互。
+                        self._persist_messages(context.messages[result_start:])
 
                 # 同一轮既完成目标又到达上限时，以完成目标为准。
                 if response.stop_reason == "end_turn":

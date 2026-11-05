@@ -56,6 +56,16 @@ def run(
     cmd_run(goal, config)
 
 
+@app.command("chat", help="Start a multi-turn chat session")
+# 创建多轮聊天会话，复用 Core 的事件订阅和消息历史
+def chat() -> None:
+    from kama_claude.cli.commands.chat import cmd_chat
+
+    config = get_config()
+    setup_logging(config)
+    cmd_chat(config)
+
+
 @core_app.command("start", help="Start the daemon in the background")
 # 加载配置并启动后台 Core
 def core_start() -> None:

@@ -39,10 +39,11 @@ class TracingProvider:
         run_id: str,
         *,
         step: int = 0,
+        system: str | None = None,
     ) -> LlmResponse:
         call_data: dict[str, Any]
         if self._include_payload:
-            call_data = {"messages": messages, "tool_schemas": tool_schemas}
+            call_data = {"messages": messages, "tool_schemas": tool_schemas, "system": system}
         else:
             call_data = {
                 "message_count": len(messages),
@@ -63,7 +64,9 @@ class TracingProvider:
 
         t0 = time.monotonic()
         try:
-            result = await self._inner.chat(messages, tool_schemas, bus, run_id, step=step)
+            result = await self._inner.chat(
+                messages, tool_schemas, bus, run_id, step=step, system=system,
+            )
         except (Exception, asyncio.CancelledError) as exc:
             kind = "api_cancelled" if isinstance(exc, asyncio.CancelledError) else "api_error"
             self._trace.emit(

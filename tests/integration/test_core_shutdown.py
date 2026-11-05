@@ -47,6 +47,7 @@ async def test_core_cancellation_closes_clients_and_finishes_run(
             run_id: str,
             *,
             step: int = 0,
+            system: str | None = None,
         ) -> LlmResponse:
             entered_runs.add(run_id)
             if len(entered_runs) == active_runs:
@@ -68,6 +69,7 @@ async def test_core_cancellation_closes_clients_and_finishes_run(
         return server
 
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("KAMA_SESSIONS_DIR", str(tmp_path / "sessions"))
     monkeypatch.setattr(daemon, "SocketServer", create_server)
     monkeypatch.setattr(daemon, "get_config", lambda: config)
     monkeypatch.setattr(daemon, "setup_logging", lambda config: None)
@@ -124,7 +126,7 @@ async def test_core_cancellation_closes_clients_and_finishes_run(
                 assert finished[run_id]["reason"] == "cancelled"
                 persisted = [
                     json.loads(line)
-                    for line in (tmp_path / "runs" / run_id / "events.jsonl")
+                    for line in next((tmp_path / "sessions").glob(f"*/runs/{run_id}/events.jsonl"))
                     .read_text(encoding="utf-8")
                     .splitlines()
                 ]

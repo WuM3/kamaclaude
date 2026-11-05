@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import Discriminator, Field
 
 from kama_claude.core.bus.base import ProtocolModel
+from kama_claude.core.session.model import SessionMode, SessionStatus
 
 
 class PingCommand(ProtocolModel):
@@ -40,10 +41,54 @@ class EventSubscribeResult(ProtocolModel):
     replayed_count: int = 0
 
 
+class SessionCreateCommand(ProtocolModel):
+    type: Literal["session.create"] = "session.create"
+    mode: SessionMode = "chat"
+    title: str = ""
+
+
+class SessionCreateResult(ProtocolModel):
+    session_id: str
+    status: SessionStatus
+
+
+class SessionSendMessageCommand(ProtocolModel):
+    type: Literal["session.send_message"] = "session.send_message"
+    session_id: str
+    content: str
+
+
+class SessionSendMessageResult(ProtocolModel):
+    run_id: str
+
+
+class SessionGetHistoryCommand(ProtocolModel):
+    type: Literal["session.get_history"] = "session.get_history"
+    session_id: str
+
+
+class SessionGetHistoryResult(ProtocolModel):
+    messages: list[dict[str, Any]]
+    status: SessionStatus
+
+
+class SessionCloseCommand(ProtocolModel):
+    type: Literal["session.close"] = "session.close"
+    session_id: str
+
+
+class SessionCloseResult(ProtocolModel):
+    status: SessionStatus
+
+
 # 根据 type 字段决定命令类型的判别联合
 Command = Annotated[
     PingCommand
     | AgentRunCommand
-    | EventSubscribeCommand,
+    | EventSubscribeCommand
+    | SessionCreateCommand
+    | SessionSendMessageCommand
+    | SessionGetHistoryCommand
+    | SessionCloseCommand,
     Discriminator("type"),
 ]
