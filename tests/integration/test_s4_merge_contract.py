@@ -15,9 +15,10 @@ from kama_claude.core import daemon, runner
 from kama_claude.core.config import KamaConfig, TraceConfig
 from kama_claude.core.daemon import CoreApp
 from kama_claude.core.events.bus import EventBus
-from kama_claude.core.ipc.client import SocketClient
+from kama_claude.core.ipc.client import IpcError, SocketClient
 from kama_claude.core.ipc.server import SocketServer
 from kama_claude.core.llm.types import LlmResponse, ToolCallBlock
+from kama_claude.core.session.manager import SESSION_BUSY
 from kama_claude.tui.app import ChatTextArea, KamaTuiApp
 
 
@@ -101,6 +102,7 @@ async def test_chat_history_notes_and_session_run_files(
             ), 5)
             results.append(result["run_id"])
         history = await client.send_command("session.get_history", {"session_id": sid})
+        assert history["status"] == "waiting_for_input"
         assert len(history["messages"]) == 6
         assert seen[-1][0][-1] == {"role": "user", "content": "请继续说明"}
         assert seen[-1][0][0] == {"role": "user", "content": "记住项目版本"}
@@ -154,7 +156,7 @@ async def test_tui_chat_submission_and_quit_keep_core_run_alive(
             prompt.text = "第一行\n第二行"
             await asyncio.wait_for(pilot.press("enter"), 3)
             await asyncio.wait_for(entered.wait(), 2)
-            assert app._busy and prompt.disabled
+            assert app._busy and prompt.disabled and prompt.read_only
             await asyncio.wait_for(pilot.press("ctrl+q"), 3)
         tasks = list(core._running_runs)
         if app._send_task is not None:
@@ -165,5 +167,133 @@ async def test_tui_chat_submission_and_quit_keep_core_run_alive(
         release.set()
         await asyncio.wait_for(asyncio.gather(*tasks), 3)
         assert core._session_manager()._store.read_meta(sid).status == "waiting_for_input"
+    finally:
+        release.set()
+
+
+# 通过两个真实连接并发请求，确认繁忙消息不排队、不写入历史，也不产生第二个 Run。
+async def test_session_busy_is_structured_over_ipc(
+    session_core: tuple[CoreApp, int], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    core, port = session_core
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class WaitingProvider:
+        async def chat(
+            self, messages: list[dict[str, object]], tool_schemas: list[dict[str, object]],
+            bus: EventBus, run_id: str, *, step: int = 0, system: str | None = None,
+        ) -> LlmResponse:
+            entered.set()
+            await release.wait()
+            return LlmResponse(stop_reason="end_turn", text="done")
+
+    monkeypatch.setattr(runner, "AnthropicProvider", lambda model: WaitingProvider())
+    async with connected(port) as first, connected(port) as second:
+        created = await first.send_command("session.create", {"mode": "chat"})
+        sid = created["session_id"]
+        task = asyncio.create_task(first.send_command(
+            "session.send_message", {"session_id": sid, "content": "第一轮"},
+        ))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            history = await second.send_command("session.get_history", {"session_id": sid})
+            assert history["status"] == "running"
+            for method, params in (
+                ("session.send_message", {"session_id": sid, "content": "拒绝这一轮"}),
+                ("session.close", {"session_id": sid}),
+            ):
+                with pytest.raises(IpcError) as exc:
+                    await asyncio.wait_for(second.send_command(method, params), 2)
+                assert exc.value.code == SESSION_BUSY
+            manager = core._session_manager()
+            assert len(manager._store.read_meta(sid).run_ids) == 1
+            assert manager._store.read_messages(sid) == [{"role": "user", "content": "第一轮"}]
+        finally:
+            release.set()
+            await asyncio.wait_for(task, 3)
+
+
+async def test_agent_run_creates_and_closes_one_shot_session(
+    session_core: tuple[CoreApp, int], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    core, port = session_core
+    closed = asyncio.Event()
+
+    async def on_event(event: Any) -> None:
+        if event.type == "session.closed":
+            closed.set()
+
+    class OneShotProvider:
+        async def chat(
+            self, messages: list[dict[str, object]], tool_schemas: list[dict[str, object]],
+            bus: EventBus, run_id: str, *, step: int = 0, system: str | None = None,
+        ) -> LlmResponse:
+            assert messages == [{"role": "user", "content": "单次目标"}]
+            assert len(tool_schemas) == 8
+            return LlmResponse(stop_reason="end_turn", text="完成")
+
+    core._bus.subscribe(on_event)
+    monkeypatch.setattr(runner, "AnthropicProvider", lambda model: OneShotProvider())
+    async with connected(port) as client:
+        result = await client.send_command("agent.run", {"goal": "单次目标"})
+        await asyncio.wait_for(closed.wait(), 2)
+        manager = core._session_manager()
+        sessions = list(manager._sessions.values())
+        assert len(sessions) == 1
+        session = sessions[0]
+        assert session.mode == "one_shot" and session.status == "closed"
+        assert session.run_ids == [result["run_id"]]
+        assert manager._store.read_messages(session.id)[-1] == {
+            "role": "assistant", "content": [{"type": "text", "text": "完成"}],
+        }
+        assert core._events_path(result["run_id"]).exists()
+
+
+# 会话在断线期间完成时，waiting 事件无法回放；界面必须查询当前状态再开放输入。
+async def test_tui_reconnect_syncs_session_finished_while_offline(
+    session_core: tuple[CoreApp, int], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    core, port = session_core
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class WaitingProvider:
+        async def chat(
+            self, messages: list[dict[str, object]], tool_schemas: list[dict[str, object]],
+            bus: EventBus, run_id: str, *, step: int = 0, system: str | None = None,
+        ) -> LlmResponse:
+            entered.set()
+            await release.wait()
+            return LlmResponse(stop_reason="end_turn", text="done")
+
+    monkeypatch.setattr(runner, "AnthropicProvider", lambda model: WaitingProvider())
+    app = KamaTuiApp("127.0.0.1", port)
+    app.RECONNECT_DELAY = 0.3
+    try:
+        async with app.run_test(size=(100, 35)) as pilot:
+            async with asyncio.timeout(5):
+                while app._client is None:
+                    await asyncio.sleep(0.01)
+            first = app._client
+            assert first is not None and app._session_id is not None
+            sid = app._session_id
+            prompt = app.query_one("#prompt", ChatTextArea)
+            prompt.text = "第一轮"
+            prompt.focus()
+            await pilot.press("enter")
+            await asyncio.wait_for(entered.wait(), 2)
+            tasks = list(core._running_runs)
+            await first.close()
+            async with asyncio.timeout(5):
+                while app._client is not None:
+                    await asyncio.sleep(0.01)
+            assert app._client is None
+            release.set()
+            await asyncio.wait_for(asyncio.gather(*tasks), 3)
+            async with asyncio.timeout(5):
+                while app._client is None or app._client is first or app._busy:
+                    await asyncio.sleep(0.01)
+            assert app._client is not None and app._client is not first
+            assert app._session_id == sid
+            assert not app._busy and not prompt.disabled and not prompt.read_only
     finally:
         release.set()

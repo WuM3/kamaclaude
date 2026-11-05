@@ -2,6 +2,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+from pydantic import ValidationError
+
 from kama_claude.core.session.model import Session
 from kama_claude.core.session.store import SessionStore
 
@@ -104,3 +107,64 @@ def test_new_user_message_survives_interrupted_tool_exchange(tmp_path: Path) -> 
         {"role": "user", "content": "旧目标"},
         {"role": "user", "content": "新的目标"},
     ]
+
+
+@pytest.mark.parametrize("result_ids", [["t1"], ["t1", "t1"], ["t1", "other"], []])
+def test_incomplete_tool_batch_is_skipped_atomically(
+    tmp_path: Path, result_ids: list[str],
+) -> None:
+    store = SessionStore(tmp_path)
+    store.append_message("sess-1", "user", "旧目标")
+    store.append_message("sess-1", "assistant", [
+        {"type": "tool_use", "id": uid, "name": "read_file", "input": {}}
+        for uid in ("t1", "t2")
+    ])
+    if result_ids:
+        store.append_message("sess-1", "user", [
+            {"type": "tool_result", "tool_use_id": uid, "content": "已完成"}
+            for uid in result_ids
+        ])
+    store.append_message("sess-1", "user", "新目标")
+    assert store.read_messages("sess-1") == [
+        {"role": "user", "content": "旧目标"},
+        {"role": "user", "content": "新目标"},
+    ]
+    # 原始证据仍在磁盘，清理仅作用于发给模型的历史。
+    assert '"type": "tool_use"' in (tmp_path / "sess-1/thread.jsonl").read_text("utf-8")
+
+
+def test_unmatched_result_preserves_new_user_text(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path)
+    store.append_message("sess-1", "user", [
+        {"type": "tool_result", "tool_use_id": "missing", "content": "old"},
+        {"type": "text", "text": "继续处理"},
+    ])
+    assert store.read_messages("sess-1") == [
+        {"role": "user", "content": [{"type": "text", "text": "继续处理"}]},
+    ]
+
+
+def test_torn_utf8_row_does_not_swallow_next_message(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path)
+    store.append_message("sess-1", "user", "有效消息")
+    path = tmp_path / "sess-1/thread.jsonl"
+    with path.open("ab") as stream:
+        stream.write(b'[]\n{"role":"assistant","content":[1]}\n{"content":"\xe4\xb8')
+    store.append_message("sess-1", "user", "新的中文问题")
+    assert store.read_messages("sess-1") == [
+        {"role": "user", "content": "有效消息"},
+        {"role": "user", "content": "新的中文问题"},
+    ]
+
+
+def test_session_metadata_validates_lifecycle(tmp_path: Path) -> None:
+    session = Session(
+        id="sess-1", mode="chat", status="running", title="", created_at="t", updated_at="t",
+    )
+    store = SessionStore(tmp_path)
+    store.write_meta(session)
+    assert store.read_meta(session.id).status == "running"
+    with pytest.raises(ValidationError):
+        Session.from_dict({**session.to_dict(), "mode": "unknown"})
+    with pytest.raises(ValidationError):
+        session.status = "unknown"  # type: ignore[assignment]

@@ -306,6 +306,8 @@ async def test_session_history_and_notes_injected(tmp_path: Path) -> None:
     assert provider.messages == [{"role": "user", "content": "remember python"}]
     assert provider.system is not None
     assert "Python 3.12" in provider.system
+    assert "task_create" in provider.system
+    assert "blocked_by" in provider.system
     assert (store.runs_dir("sess-1") / "run-new" / "events.jsonl").exists()
     assert not (tmp_path / "runs" / "run-new").exists()
 
@@ -361,3 +363,147 @@ async def test_session_registers_note_save_tool(tmp_path: Path) -> None:
     await runner.run_and_capture("remember", run_id="run-1", session=session, store=store)
 
     assert "Use Python 3.12" in store.read_notes("sess-1")
+
+
+# 在第二次模型请求仍挂起时检查磁盘，避免仅在 Run 结束后落盘也能通过。
+async def test_session_messages_persist_before_next_model_request(tmp_path: Path) -> None:
+    from kama_claude.core.session.manager import SessionManager
+    from kama_claude.core.session.store import SessionStore
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    store = SessionStore(tmp_path)
+    bus = EventBus()
+    tool_starts: list[list[dict]] = []
+    finished_threads: list[list[dict]] = []
+
+    async def inspect(event: BaseModel) -> None:
+        if event.type == "tool.call_started":  # type: ignore[attr-defined]
+            # tool_use 在工具开始前已经落盘；此刻尚不配对，直接检查原始文件。
+            path = store.session_dir(session.id) / "thread.jsonl"
+            tool_starts.append([json.loads(line) for line in path.read_text("utf-8").splitlines()])
+        elif event.type == "run.finished":  # type: ignore[attr-defined]
+            finished_threads.append(store.read_messages(session.id))
+
+    class IncrementalProvider:
+        async def chat(
+            self, messages: list[dict[str, object]], tool_schemas: list[dict[str, object]],
+            bus: EventBus, run_id: str, *, step: int = 0, system: str | None = None,
+        ) -> LlmResponse:
+            if step == 1:
+                return LlmResponse(stop_reason="tool_use", tool_calls=[
+                    ToolCallBlock("n1", "note_save", {"content": "使用 Python 3.12"}),
+                    ToolCallBlock("n2", "note_save", {"content": "使用 PowerShell"}),
+                ])
+            entered.set()
+            await release.wait()
+            return LlmResponse(stop_reason="end_turn", text="已记录")
+
+    bus.subscribe(inspect)
+    runner = AgentRunner(_config(), provider=IncrementalProvider(), bus=bus)
+    manager = SessionManager(store, lambda: runner, bus)
+    session = await manager.create("chat")
+    task = asyncio.create_task(manager.send_message(session.id, "记住环境", run_id="r1"))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        assert not task.done()
+        messages = store.read_messages(session.id)
+        assert [m["role"] for m in messages] == ["user", "assistant", "user"]
+        assert len(messages[-1]["content"]) == 2
+        assert len(tool_starts) == 2
+        assert all(rows[-1]["content"][0]["type"] == "tool_use" for rows in tool_starts)
+        assert "Python 3.12" in store.read_notes(session.id)
+    finally:
+        release.set()
+        await task
+    messages = store.read_messages(session.id)
+    assert finished_threads == [messages]
+    assert len(messages) == 4  # 当前 user 和模型/工具消息均只写入一次。
+    assert messages[-1] == {
+        "role": "assistant", "content": [{"type": "text", "text": "已记录"}],
+    }
+    rows = [json.loads(line) for line in (store.session_dir(session.id) / "thread.jsonl").read_text("utf-8").splitlines()]
+    assert {row["run_id"] for row in rows} == {"r1"}
+
+
+@pytest.mark.parametrize("mode", [None, "one_shot"])
+async def test_one_shot_and_plain_run_keep_original_eight_tools(tmp_path: Path, mode: str | None) -> None:
+    from kama_claude.core.session.model import Session
+    from kama_claude.core.session.store import SessionStore
+
+    class ToolProvider(_EndTurnProvider):
+        async def chat(
+            self, messages: list[dict[str, object]], tool_schemas: list[dict[str, object]],
+            bus: EventBus, run_id: str, *, step: int = 0, system: str | None = None,
+        ) -> LlmResponse:
+            assert {schema["name"] for schema in tool_schemas} == {
+                "read_file", "list_dir", "write_file", "bash", "task_create", "task_update",
+                "task_list", "task_get",
+            }
+            return LlmResponse(stop_reason="end_turn", text="done")
+
+    store = SessionStore(tmp_path / "sessions") if mode else None
+    session = Session(
+        id="sess-1", mode="one_shot", status="running", title="", created_at="t", updated_at="t",
+    ) if mode else None
+    if store is not None and session is not None:
+        store.append_message(session.id, "user", "hello")
+    runner = AgentRunner(_config(), provider=ToolProvider(), runs_dir=tmp_path / "runs")
+    outcome = await runner.run_and_capture("hello", session=session, store=store)
+    assert outcome.status == "success"
+
+
+async def test_cancelled_tool_batch_is_persisted_and_next_turn_can_continue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kama_claude.core.session.manager import SessionManager
+    from kama_claude.core.session.store import SessionStore
+    from kama_claude.core.tools.base import ToolResult
+    from kama_claude.core.tools.builtin import BashTool
+
+    entered = asyncio.Event()
+
+    async def wait_tool(self: BashTool, params: dict[str, object]) -> ToolResult:
+        entered.set()
+        await asyncio.Event().wait()
+        raise AssertionError("工具应被取消")
+
+    class InterruptedProvider:
+        calls = 0
+
+        async def chat(
+            self, messages: list[dict[str, object]], tool_schemas: list[dict[str, object]],
+            bus: EventBus, run_id: str, *, step: int = 0, system: str | None = None,
+        ) -> LlmResponse:
+            self.calls += 1
+            if self.calls == 1:
+                return LlmResponse(stop_reason="tool_use", tool_calls=[
+                    ToolCallBlock("saved", "note_save", {"content": "保留已保存的事实"}),
+                    ToolCallBlock("waiting", "bash", {"command": "test-wait"}),
+                ])
+            assert messages == [
+                {"role": "user", "content": "第一轮"},
+                {"role": "user", "content": "继续"},
+            ]
+            assert "保留已保存的事实" in (system or "")
+            return LlmResponse(stop_reason="end_turn", text="继续完成")
+
+    monkeypatch.setattr(BashTool, "invoke", wait_tool)
+    store = SessionStore(tmp_path)
+    runner = AgentRunner(_config(), provider=InterruptedProvider())
+    manager = SessionManager(store, lambda: runner, EventBus())
+    session = await manager.create("chat")
+    task = asyncio.create_task(manager.send_message(session.id, "第一轮", run_id="r1"))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert session.status == "waiting_for_input"
+    rows = [json.loads(line) for line in (store.session_dir(session.id) / "thread.jsonl").read_text("utf-8").splitlines()]
+    assert rows[-1]["content"] == [
+        {"type": "tool_result", "tool_use_id": "saved", "content": "saved"},
+    ]
+    await manager.send_message(session.id, "继续", run_id="r2")
+    assert len(store.read_messages(session.id)) == 3
+    assert store.read_meta(session.id).run_ids == ["r1", "r2"]

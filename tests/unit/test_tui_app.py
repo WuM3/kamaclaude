@@ -229,6 +229,35 @@ async def test_other_session_does_not_unlock_prompt(monkeypatch: pytest.MonkeyPa
         assert not app._busy and not prompt.disabled
 
 
+async def test_prompt_waits_for_session_event_and_stays_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = KamaTuiApp("127.0.0.1", 9999)
+    monkeypatch.setattr(app, "_socket_loop", AsyncMock())
+    async with app.run_test():
+        app._client = Mock()
+        app._session_id = "mine"
+        app._handle_event({
+            "type": "session.message_received", "session_id": "mine", "run_id": "r1",
+        })
+        prompt = app._prompt()
+        assert prompt is not None and prompt.disabled and prompt.read_only
+        app._handle_event({"type": "run.finished", "run_id": "r1", "status": "success"})
+        assert app._busy and prompt.disabled and prompt.read_only
+        app._handle_event({
+            "type": "session.waiting_for_input", "session_id": "mine", "last_run_id": "old",
+        })
+        assert app._busy and prompt.disabled
+        app._handle_event({
+            "type": "session.waiting_for_input", "session_id": "mine", "last_run_id": "r1",
+        })
+        assert not app._busy and not prompt.disabled and not prompt.read_only
+        app._handle_event({"type": "session.closed", "session_id": "mine"})
+        assert prompt.disabled and prompt.read_only
+        app._refresh_prompt()
+        assert prompt.disabled and prompt.read_only
+
+
 # 功能：流式阶段保留原始 Markdown 文本，完成后只渲染一次 Markdown
 # 设计：分段传入标题和粗体语法，分别检查流中与流末的真实渲染对象，并验证重复结束不重绘
 def test_stream_defers_markdown_until_finished() -> None:

@@ -74,6 +74,8 @@ class CoreApp:
     # 延迟创建会话管理器，兼容直接装配 Core 的现有测试和运行入口
     def _session_manager(self) -> SessionManager:
         if self._sessions is None:
+            # Store 是这场服务进程里共用的文件读写对象，Manager 会把它交给每轮 Runner。
+            # self._new_runner 没有括号：这里只保存“创建 Runner 的方法”，还没启动模型。
             self._sessions = SessionManager(
                 SessionStore(self._sessions_root), runner_factory=self._new_runner, bus=self._bus,
             )
@@ -82,10 +84,13 @@ class CoreApp:
     # 托管会话运行并记录后台结果，客户端断线不会取消 Core 中的任务
     def _start_session_run(self, sid: str, content: str) -> tuple[str, asyncio.Task[str]]:
         run_id = new_run_id()
+        # 这里的 Task 属于 Core 的事件循环，不是 TUI 中等待响应的那个 Task。
+        # 把同一个 run_id 交给 Manager，用户消息、meta、工具事件才能对应到同一轮。
         task = asyncio.create_task(
             self._session_manager().send_message(sid, content, run_id=run_id)
         )
         self._current_run_task = task
+        # Core 保留这些 Task 的引用，客户端退出后仍由 Core 管理；服务关闭时统一取消。
         self._running_runs.add(task)
         task.add_done_callback(lambda done: self._report_run_result(run_id, done))
         return run_id, task
@@ -119,14 +124,18 @@ class CoreApp:
     async def _session_send_handler(self, params: dict[str, Any]) -> SessionSendMessageResult:
         cmd = SessionSendMessageCommand.model_validate(params)
         run_id, task = self._start_session_run(cmd.session_id, cmd.content)
+        # shield 保护 Core 中的执行 Task：连接侧的等待被取消，不会顺带取消这个 Run。
+        # 当前 handler 仍等整轮处理结束才返回；过程中的文字另走 event.push 通知。
         await asyncio.shield(task)
         return SessionSendMessageResult(run_id=run_id)
 
     # 返回会话中可直接发送给模型的消息历史
     async def _session_history_handler(self, params: dict[str, Any]) -> SessionGetHistoryResult:
         cmd = SessionGetHistoryCommand.model_validate(params)
-        messages = await self._session_manager().get_history(cmd.session_id)
-        return SessionGetHistoryResult(messages=messages)
+        manager = self._session_manager()
+        messages = await manager.get_history(cmd.session_id)
+        # 重连时可能错过 session.waiting_for_input；TUI 用 status 判断现在能否输入。
+        return SessionGetHistoryResult(messages=messages, status=manager.get_status(cmd.session_id))
 
     # 关闭空闲会话；正在运行的会话保留结构化 busy 错误
     async def _session_close_handler(self, params: dict[str, Any]) -> SessionCloseResult:

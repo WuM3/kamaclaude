@@ -54,13 +54,19 @@ class SessionStore:
         content: MessageContent,
         run_id: str | None = None,
     ) -> None:
+        # role/content 是之后要交给模型的消息；ts/run_id 只供本地排查“哪一轮写的”。
         row: dict[str, Any] = {"ts": _now(), "role": role, "content": content}
         if run_id is not None:
             row["run_id"] = run_id
         path = self.session_dir(sid)
         path.mkdir(parents=True, exist_ok=True)
-        with (path / "thread.jsonl").open("a", encoding="utf-8") as f:
-            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        with (path / "thread.jsonl").open("ab+") as f:
+            # 上次写入若被中断，先结束残行，防止本轮 user 消息也被拼进损坏的 JSON。
+            if f.tell():
+                f.seek(-1, 2)
+                if f.read(1) != b"\n":
+                    f.write(b"\n")
+            f.write((json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8"))
 
     # 批量追加一次 run 新产生的消息到 thread.jsonl
     def append_messages(
@@ -84,13 +90,16 @@ class SessionStore:
             return []
 
         messages: list[dict[str, Any]] = []
-        for line_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        for line_no, line in enumerate(path.read_bytes().splitlines(), start=1):
             if not line:
                 continue
             try:
                 row = json.loads(line)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, UnicodeDecodeError):
                 logger.warning("skip broken thread row sid=%s line=%s", sid, line_no)
+                continue
+            if not isinstance(row, dict):
+                logger.warning("skip invalid thread row sid=%s line=%s", sid, line_no)
                 continue
             role = row.get("role")
             if role not in ("user", "assistant"):
@@ -101,39 +110,66 @@ class SessionStore:
                     role,
                 )
                 continue
-            messages.append({"role": role, "content": row.get("content", "")})
+            content = row.get("content", "")
+            if not isinstance(content, str) and not (
+                isinstance(content, list) and all(isinstance(block, dict) for block in content)
+            ):
+                logger.warning("skip invalid thread content sid=%s line=%s", sid, line_no)
+                continue
+            # 读取时去掉本地记录字段，不能把整条 JSONL（含 ts/run_id）直接发给模型 API。
+            messages.append({"role": role, "content": content})
 
+        # 这里只清理损坏或未配对的交互，没有“保留最后 N 条”的窗口或自动摘要。
         return self._trim_orphan_tool_use(messages)
 
-    # 裁掉尾部未配对 tool_use 以及其后的消息，避免 Anthropic messages.invalid
+    # 工具调用与紧随其后的整批结果原子恢复；不完整交互保留在磁盘，不发给模型。
     def _trim_orphan_tool_use(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        pending: set[str] = set()
         clean: list[dict[str, Any]] = []
-        last_balanced = 0
-        for msg in messages:
-            content = msg.get("content")
-            has_tool_result = isinstance(content, list) and any(
-                block.get("type") == "tool_result" for block in content
-            )
-            if pending and msg.get("role") == "user" and not has_tool_result:
-                logger.warning("skip interrupted tool exchange before the next user message")
-                clean = clean[:last_balanced]
-                pending.clear()
+        skip_result = False
+        for index, msg in enumerate(messages):
+            if skip_result:
+                skip_result = False
+                continue
+            content = msg["content"]
+            if not isinstance(content, list):
+                clean.append(msg)
+                continue
+
+            uses = [b for b in content if b.get("type") == "tool_use"]
+            if msg["role"] == "assistant" and uses:
+                # 一条 assistant 可以请求多个工具；对应结果必须紧跟在下一条 user 中。
+                # 例如调用编号是 [read-1, note-1]，结果也必须各有一个，不能缺少或重复。
+                next_msg = messages[index + 1] if index + 1 < len(messages) else None
+                results = (
+                    next_msg["content"]
+                    if next_msg is not None and next_msg["role"] == "user"
+                    and isinstance(next_msg["content"], list) else []
+                )
+                use_ids = [b.get("id") for b in uses]
+                result_ids = [
+                    b.get("tool_use_id") for b in results if b.get("type") == "tool_result"
+                ]
+                if (
+                    next_msg is not None
+                    and all(isinstance(uid, str) and uid for uid in use_ids + result_ids)
+                    and len(set(use_ids)) == len(use_ids)
+                    and len(result_ids) == len(use_ids)
+                    and set(result_ids) == set(use_ids)
+                ):
+                    clean.extend([msg, next_msg])
+                    skip_result = True
+                else:
+                    # 不完整的整组交互只从本次模型输入中跳过，原始文件和后续新问题仍保留。
+                    logger.warning("skip interrupted tool exchange in thread")
+                continue
+
+            # 没有相邻 tool_use 的 tool_result 不能进入 API；混合消息中的新文本仍保留。
+            if msg["role"] == "user" and any(b.get("type") == "tool_result" for b in content):
+                remaining = [b for b in content if b.get("type") != "tool_result"]
+                if remaining:
+                    clean.append({"role": "user", "content": remaining})
+                continue
             clean.append(msg)
-            if isinstance(content, list):
-                if msg.get("role") == "assistant":
-                    for block in content:
-                        if block.get("type") == "tool_use":
-                            pending.add(str(block.get("id", "")))
-                elif msg.get("role") == "user":
-                    for block in content:
-                        if block.get("type") == "tool_result":
-                            pending.discard(str(block.get("tool_use_id", "")))
-            if not pending:
-                last_balanced = len(clean)
-        if pending:
-            logger.warning("trim orphan tool_use blocks from thread")
-            return clean[:last_balanced]
         return clean
 
     # 读取 notes.md 全文，文件不存在时返回空字符串

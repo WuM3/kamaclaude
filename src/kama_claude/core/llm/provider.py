@@ -8,19 +8,8 @@ import anthropic
 
 from kama_claude.core.bus.events import LlmModelSelectedEvent, LlmTokenEvent, LlmUsageEvent
 from kama_claude.core.events.bus import EventBus
+from kama_claude.core.llm.base import DEFAULT_SYSTEM_PROMPT
 from kama_claude.core.llm.types import LlmResponse, ToolCallBlock, UsageStats
-
-_SYSTEM_PROMPT = (
-    "You are a helpful AI assistant. "
-    "Use the available tools to complete the user's goal. "
-    "For a multi-step goal, use task_create to keep a small plan, including blocked_by "
-    "dependencies when later work needs earlier results. Use task_list or task_get to "
-    "check the plan. Start only tasks with no unfinished dependencies: mark them "
-    "in_progress before doing the work, and completed only after checking the result. "
-    "If a tool fails, inspect its error and adjust the plan instead of claiming success. "
-    "Simple goals may be completed directly without creating tasks. "
-    "When the goal is fully achieved, respond with a final answer and do not call any more tools."
-)
 
 
 # 返回当前 UTC 时间的 ISO 8601 字符串
@@ -58,13 +47,15 @@ class AnthropicProvider:
         system_blocks: list[dict[str, object]] = [
             {
                 "type": "text",
-                "text": system or _SYSTEM_PROMPT,
+                "text": system or DEFAULT_SYSTEM_PROMPT,
                 "cache_control": {"type": "ephemeral"},
             },
         ]
 
         tools: list[dict[str, object]] = list(tool_schemas)
         if tools:
+            # 缓存标记放在 system 和最后一个工具说明上；本段代码没给历史消息设置缓存点。
+            # 是否命中由服务端返回的 usage 说明，缓存不能代替 Runner 读取会话历史。
             last = dict(tools[-1])
             last["cache_control"] = {"type": "ephemeral"}
             tools = tools[:-1] + [last]
@@ -80,6 +71,7 @@ class AnthropicProvider:
 
         text_parts: list[str] = []
 
+        # 真正向模型服务发送的是 kwargs 中的 system/messages/tools；本地对象不会随请求发送。
         async with self._client.messages.stream(**kwargs) as stream:
             async for text in stream.text_stream:
                 await bus.publish(LlmTokenEvent(run_id=run_id, token=text, ts=_now()))
@@ -104,6 +96,7 @@ class AnthropicProvider:
         tool_calls: list[ToolCallBlock] = []
         for block in final_message.content:
             if block.type == "tool_use":
+                # 解析出模型选择的名称和参数，返回 Loop 后才由本地工具执行。
                 tool_calls.append(
                     ToolCallBlock(id=block.id, name=block.name, input=dict(block.input))
                 )

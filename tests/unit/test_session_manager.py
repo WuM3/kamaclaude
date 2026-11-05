@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import pytest
@@ -7,7 +8,12 @@ import pytest
 from kama_claude.core.bus.envelope import HandlerError
 from kama_claude.core.events.bus import EventBus
 from kama_claude.core.runner import RunOutcome
-from kama_claude.core.session.manager import SESSION_CLOSED, SESSION_NOT_FOUND, SessionManager
+from kama_claude.core.session.manager import (
+    SESSION_BUSY,
+    SESSION_CLOSED,
+    SESSION_NOT_FOUND,
+    SessionManager,
+)
 from kama_claude.core.session.model import Session
 from kama_claude.core.session.store import SessionStore
 
@@ -102,3 +108,54 @@ async def test_closed_session_rejects_message(tmp_path: Path) -> None:
     with pytest.raises(HandlerError) as exc:
         await manager.send_message(session.id, "again")
     assert exc.value.code == SESSION_CLOSED
+
+
+async def test_busy_session_rejects_send_and_close_but_other_session_runs(tmp_path: Path) -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class WaitingRunner(_Runner):
+        async def run_and_capture(self, goal: str, **kwargs: object) -> RunOutcome:
+            if goal == "等待":
+                entered.set()
+                await release.wait()
+            return RunOutcome(status="success", result="done", reason=None)
+
+    store = SessionStore(tmp_path)
+    manager = SessionManager(store, lambda: WaitingRunner(), EventBus())  # type: ignore[arg-type]
+    first = await manager.create("chat")
+    second = await manager.create("chat")
+    task = asyncio.create_task(manager.send_message(first.id, "等待"))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        assert store.read_meta(first.id).status == "running"
+        for request in (manager.send_message(first.id, "不应排队"), manager.close(first.id)):
+            with pytest.raises(HandlerError) as exc:
+                await request
+            assert exc.value.code == SESSION_BUSY
+        await asyncio.wait_for(manager.send_message(second.id, "独立会话"), 2)
+        assert manager.get_status(second.id) == "waiting_for_input"
+        assert len(store.read_meta(first.id).run_ids) == 1
+        assert store.read_messages(first.id) == [{"role": "user", "content": "等待"}]
+    finally:
+        release.set()
+        await task
+    assert manager.get_status(first.id) == "waiting_for_input"
+
+
+@pytest.mark.parametrize("mode", ["chat", "one_shot"])
+async def test_runner_initialization_failure_releases_session(
+    tmp_path: Path, mode: str,
+) -> None:
+    def fail_runner() -> _Runner:
+        raise RuntimeError("初始化失败")
+
+    store = SessionStore(tmp_path)
+    manager = SessionManager(store, fail_runner, EventBus())  # type: ignore[arg-type]
+    session = await manager.create(mode)  # type: ignore[arg-type]
+    with pytest.raises(RuntimeError, match="初始化失败"):
+        await manager.send_message(session.id, "hello")
+    assert store.read_meta(session.id).status == (
+        "closed" if mode == "one_shot" else "waiting_for_input"
+    )
+    # 锁必须已释放，聊天会话仍可由用户关闭。
+    await manager.close(session.id)

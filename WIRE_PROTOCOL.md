@@ -378,6 +378,7 @@ All commands are sent as JSON-RPC 2.0 requests. The top-level `method` field is 
     "status": {
       "enum": [
         "active",
+        "running",
         "waiting_for_input",
         "closed"
       ],
@@ -527,6 +528,7 @@ All commands are sent as JSON-RPC 2.0 requests. The top-level `method` field is 
 | Field | Type | Required |
 |---|---|---|
 | `messages` | `array` | yes |
+| `status` | `string` | yes |
 
 ```json
 {
@@ -539,10 +541,21 @@ All commands are sent as JSON-RPC 2.0 requests. The top-level `method` field is 
       },
       "title": "Messages",
       "type": "array"
+    },
+    "status": {
+      "enum": [
+        "active",
+        "running",
+        "waiting_for_input",
+        "closed"
+      ],
+      "title": "Status",
+      "type": "string"
     }
   },
   "required": [
-    "messages"
+    "messages",
+    "status"
   ],
   "title": "SessionGetHistoryResult",
   "type": "object"
@@ -592,6 +605,7 @@ All commands are sent as JSON-RPC 2.0 requests. The top-level `method` field is 
     "status": {
       "enum": [
         "active",
+        "running",
         "waiting_for_input",
         "closed"
       ],

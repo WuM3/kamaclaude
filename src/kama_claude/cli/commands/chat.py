@@ -62,6 +62,7 @@ async def _chat_async(config: KamaConfig) -> int:
 
     printer = ChatPrinter()
     client.on_event(printer.handle)
+    # send_command 只负责发请求并等对应 id；必须有这个循环持续收取响应和事件，等待才会结束。
     loop_task = asyncio.create_task(client.run_event_loop())
 
     try:
@@ -74,6 +75,7 @@ async def _chat_async(config: KamaConfig) -> int:
         )
         created = await client.send_command("session.create", {"mode": "chat"})
         session_id = str(created["session_id"])
+        # 此后反复输入都复用这个 ID，不会每条问题新建 Session。
         printer.session_id = session_id
         print(f"[session: {session_id}]")
 
@@ -85,6 +87,7 @@ async def _chat_async(config: KamaConfig) -> int:
             content = line.strip()
             if not content:
                 continue
+            # 本轮 RPC 返回后才读下一条键盘输入；进度在等待期间由上面的接收循环打印。
             await client.send_command(
                 "session.send_message",
                 {"session_id": session_id, "content": content},

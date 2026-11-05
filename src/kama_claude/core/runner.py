@@ -4,6 +4,7 @@ import asyncio
 import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 
 from kama_claude.core.bus.events import RunFinishedEvent, RunStartedEvent
@@ -84,7 +85,11 @@ class AgentRunner:
         registry.register(TaskUpdateTool(task_manager))
         registry.register(TaskListTool(task_manager))
         registry.register(TaskGetTool(task_manager))
-        if session is not None and store is not None and run_id is not None:
+        # kama run 也有 Session，但 mode 是 one_shot；只有可继续聊天的会话提供笔记工具。
+        if (
+            session is not None and session.mode == "chat"
+            and store is not None and run_id is not None
+        ):
             registry.register(NoteSaveTool(store, session.id, run_id))
         return registry
 
@@ -93,6 +98,7 @@ class AgentRunner:
         self, goal: str, *, run_id: str | None = None,
         session: Session | None = None, store: SessionStore | None = None,
     ) -> RunOutcome:
+        # 本方法负责把完整上下文整理成运行结果；读历史、准备工具都在下面的 run() 中。
         context = await self.run(goal, run_id=run_id, session=session, store=store)
         return RunOutcome(status=context.status, result=context.result, reason=context.reason)
 
@@ -101,9 +107,13 @@ class AgentRunner:
         self, goal: str, *, run_id: str | None = None,
         session: Session | None = None, store: SessionStore | None = None,
     ) -> ExecutionContext:
+        if (session is None) != (store is None):
+            raise ValueError("session and store must be supplied together")
         run_id = run_id or new_run_id()
         if session is not None and store is not None:
             run_path = store.runs_dir(session.id) / run_id
+            # Manager 已先写入本轮 user 消息，所以 history 含“旧记录 + 当前这条问题”。
+            # 这里不要再把 goal 追加一次。notes 是本轮开始时的快照，下一轮才重新读文件。
             history = store.read_messages(session.id)
             notes = store.read_notes(session.id)
         else:
@@ -122,7 +132,12 @@ class AgentRunner:
             prefill_messages=history,
             session_notes=notes,
         )
-        prefill_len = len(history)
+        on_messages = (
+            # partial 先填好会话 ID 和 Run ID，返回一个待调用的函数，此刻还没写入消息。
+            # Loop 之后调用 on_messages(new_messages)，才会进入同一个 Store 的 append_messages。
+            partial(store.append_messages, session.id, run_id=run_id)
+            if session is not None and store is not None else None
+        )
 
         async with EventWriter(run_path / "events.jsonl", run_id=run_id) as writer:
             writer.subscribe(bus)
@@ -143,10 +158,11 @@ class AgentRunner:
                 # 例如 run_path=runs/r1，则任务卡由它保存到 runs/r1/.tasks/。
                 # 接着把登记好工具的 registry 交给 Loop，后面才能按名字取回工具对象。
                 registry = self._build_registry(
+                    # 任务卡仍按 Run 保存，每轮新建管理器；跨轮共享的是消息和 notes。
                     TaskManager(run_path / ".tasks"),
                     session=session, store=store, run_id=run_id,
                 )
-                loop = AgentLoop(provider, registry, bus)
+                loop = AgentLoop(provider, registry, bus, on_messages=on_messages)
                 # 把注册表交给 AgentLoop，后续每轮按工具名称取出已有对象调用。
 
                 await loop.run(context)
@@ -172,8 +188,6 @@ class AgentRunner:
                     )
                 )
 
-        if session is not None and store is not None:
-            store.append_messages(session.id, context.messages[prefill_len:], run_id=run_id)
         if cancelled:
             raise asyncio.CancelledError()
         return context

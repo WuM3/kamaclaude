@@ -69,6 +69,7 @@ class SessionGetHistoryCommand(ProtocolModel):
 
 class SessionGetHistoryResult(ProtocolModel):
     messages: list[dict[str, Any]]
+    status: SessionStatus
 
 
 class SessionCloseCommand(ProtocolModel):
