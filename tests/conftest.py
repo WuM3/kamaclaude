@@ -12,6 +12,12 @@ from pathlib import Path
 import pytest
 
 
+@pytest.fixture(autouse=True)
+# 为每个测试隔离权限策略文件，避免读取或改写用户的真实审批决定
+def isolated_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("KAMA_POLICY_FILE", str(tmp_path / "policy.toml"))
+
+
 @pytest.fixture
 def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -30,6 +36,7 @@ async def running_daemon(
     env["KAMA_LOG_LEVEL"] = "WARNING"
     env["KAMA_TRACE_FILE"] = str(tmp_path / "trace.jsonl")
     env["KAMA_SESSIONS_DIR"] = str(tmp_path / "sessions")
+    env["KAMA_POLICY_FILE"] = str(tmp_path / "policy.toml")
     # 常规 IPC 测试不使用用户密钥；真实 API 测试单独使用 integration 标记。
     env["ANTHROPIC_API_KEY"] = ""
     env["ANTHROPIC_AUTH_TOKEN"] = ""

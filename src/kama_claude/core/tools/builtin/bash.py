@@ -9,10 +9,18 @@ import subprocess
 import sys
 from pathlib import Path
 
+from pydantic import BaseModel, ConfigDict, Field
+
 from kama_claude.core.tools.base import BaseTool, ToolResult
 
 _MAX_OUTPUT_BYTES = 64 * 1024  # 64 KB
 _DEFAULT_TIMEOUT = 60
+
+
+class BashParams(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    command: str
+    timeout: int = Field(default=_DEFAULT_TIMEOUT, ge=1, le=120)
 
 
 def _decode_output(raw: bytes) -> str:
@@ -23,6 +31,7 @@ def _decode_output(raw: bytes) -> str:
 
 
 class BashTool(BaseTool):
+    params_model = BashParams
     name = "bash"
     description = (
         "Execute a Bash command and return its output (stdout + stderr combined). "
@@ -112,8 +121,9 @@ class BashTool(BaseTool):
 
     # 在子进程中执行 shell 命令，合并 stdout/stderr，超时或非零退出码时返回错误
     async def invoke(self, params: dict[str, object]) -> ToolResult:
-        command = str(params["command"])
-        timeout = min(int(str(params.get("timeout") or _DEFAULT_TIMEOUT)), 120)
+        validated = BashParams.model_validate(params)
+        command = validated.command
+        timeout = validated.timeout
 
         try:
             proc = await self._start_process(command)

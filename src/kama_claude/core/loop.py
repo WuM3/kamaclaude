@@ -4,7 +4,7 @@ import asyncio
 import logging
 from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from kama_claude.core.bus.events import StepFinishedEvent, StepStartedEvent
 from kama_claude.core.context import ExecutionContext
@@ -12,6 +12,9 @@ from kama_claude.core.events.bus import EventBus
 from kama_claude.core.llm.base import DEFAULT_SYSTEM_PROMPT, LLMProvider
 from kama_claude.core.tools.invocation import invoke_tool
 from kama_claude.core.tools.registry import ToolRegistry
+
+if TYPE_CHECKING:
+    from kama_claude.core.permissions.manager import PermissionManager
 
 logger = logging.getLogger(__name__)
 
@@ -29,11 +32,15 @@ class AgentLoop:
         bus: EventBus,
         *,
         on_messages: Callable[[list[dict[str, Any]]], None] | None = None,
+        permission_manager: PermissionManager | None = None,
+        session_id: str = "",
     ) -> None:
         self._provider = provider
         self._registry = registry
         self._bus = bus
         self._on_messages = on_messages
+        self._permission_manager = permission_manager
+        self._session_id = session_id
 
     # 在消息形成时写入会话；没有 Session 的 Runner 没有此回调。
     def _persist_messages(self, messages: list[dict[str, Any]]) -> None:
@@ -95,7 +102,9 @@ class AgentLoop:
                             # 把请求和 Runner 准备好的工具名录交给 invoke_tool，进入 invocation.py。
                             # 校验参数、限时调用工具并发布事件；普通工具错误转为结果，取消继续传播。
                             result = await invoke_tool(
-                                self._registry, tc, self._bus, context.run_id
+                                self._registry, tc, self._bus, context.run_id,
+                                permission_manager=self._permission_manager,
+                                session_id=self._session_id,
                             )
                             # 工具完成后返回到这里；result 是 ToolResult，content 是结果文字。
                             # task_create 成功时，content 是任务 JSON 字符串，含新任务的编号。

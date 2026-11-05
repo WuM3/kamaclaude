@@ -3,9 +3,16 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
+from pydantic import BaseModel, ConfigDict
+
 from kama_claude.core.tools.base import BaseTool, ToolResult
 
 _MAX_BYTES = 512 * 1024  # 512 KB
+
+
+class ReadFileParams(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    path: str
 
 
 def _read_prefix(relative_path: Path) -> bytes:
@@ -19,6 +26,7 @@ def _read_prefix(relative_path: Path) -> bytes:
 
 
 class ReadFileTool(BaseTool):
+    params_model = ReadFileParams
     name = "read_file"
     description = (
         "Read the text content of a file. "
@@ -41,6 +49,7 @@ class ReadFileTool(BaseTool):
         path_str = params["path"]
         if not isinstance(path_str, str):
             raise TypeError("path must be a string")
+        path_str = ReadFileParams.model_validate(params).path
         path = Path(path_str)
         if path.is_absolute() or path.drive or path.root:
             raise PermissionError(f"path must be relative: {path_str}")

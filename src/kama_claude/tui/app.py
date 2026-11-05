@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from typing import Any
 
 from rich.markdown import Markdown
@@ -18,6 +19,8 @@ from textual.widgets import Label, Static, TextArea
 from kama_claude.core.config import KamaConfig
 from kama_claude.core.ipc.client import IpcError, SocketClient
 from kama_claude.core.session.manager import SESSION_BUSY, SESSION_NOT_FOUND
+
+log = logging.getLogger(__name__)
 
 
 # 为折叠摘要截取指定长度的文字
@@ -92,6 +95,7 @@ class ToolCallBlock(Widget):
         self._is_error = False
         self._finished = False
         self.tooltip = escape(_param_summary(tool_name, params))
+        self._attempt = 1
 
     # 创建工具摘要与可展开的详情区域
     def compose(self) -> ComposeResult:
@@ -111,7 +115,16 @@ class ToolCallBlock(Widget):
                 f"  [{color}]{icon}[/{color}] [bold]{name}[/bold]  "
                 f"[{color}]{status}[/{color}]  [dim]{self._elapsed_ms}ms  ▸ click to expand[/dim]"
             )
-        return f"  [yellow]✎[/yellow] [bold]{name}[/bold]  [yellow]running[/yellow]"
+        status = "running" if self._attempt == 1 else f"retrying (attempt {self._attempt})"
+        return f"  [yellow]✎[/yellow] [bold]{name}[/bold]  [yellow]{status}[/yellow]"
+
+    # 可重试失败保留同一个工具块，等待后续成功或最终失败事件
+    def set_retry(self, output: str, elapsed_ms: int, attempt: int) -> None:
+        self._output = output
+        self._elapsed_ms = elapsed_ms
+        self._attempt = attempt + 1
+        if self.children:
+            self.query_one(".summary", Static).update(self._summary())
 
     # 工具调用完成时更新结果并刷新摘要（widget 未挂载时跳过 DOM 更新）
     def set_result(self, output: str, elapsed_ms: int, *, is_error: bool = False) -> None:
@@ -136,6 +149,166 @@ class ToolCallBlock(Widget):
                 f"[dim]elapsed:[/dim] {self._elapsed_ms}ms"
             )
             self.add_class("expanded")
+
+
+class PermissionSelect(Static):
+
+    can_focus = True
+
+    DEFAULT_CSS = """
+    PermissionSelect {
+        height: auto;
+        padding: 0 2;
+        margin-bottom: 1;
+    }
+    """
+
+    _CHOICES: tuple[tuple[str, str, str], ...] = (
+        ("allow_once",   "Allow once",   "y / 1"),
+        ("always_allow", "Always allow", "a / 2"),
+        ("deny_once",    "Deny",         "n / 3"),
+        ("always_deny",  "Always deny",  "d / 4"),
+    )
+    _KEY_MAP: dict[str, str] = {
+        "y": "allow_once",  "1": "allow_once",
+        "a": "always_allow","2": "always_allow",
+        "n": "deny_once",   "3": "deny_once",
+        "d": "always_deny", "4": "always_deny",
+    }
+
+    # 用户作出权限决策时发布，携带工具 ID 和决策字符串
+    class Decided(Message):
+        # 初始化决策消息，存储控件引用、工具 ID 和决策
+        def __init__(self, widget: PermissionSelect, tool_use_id: str, decision: str) -> None:
+            self.widget = widget
+            self.tool_use_id = tool_use_id
+            self.decision = decision
+            super().__init__()
+
+    # 初始化控件，存储工具 ID（用于 IPC 回复）
+    def __init__(self, tool_use_id: str) -> None:
+        super().__init__("")
+        self._tool_use_id = tool_use_id
+        self._cursor = 0
+        self._decided = False
+
+    # 挂载后绘制选项并接管键盘焦点
+    def on_mount(self) -> None:
+        self.update(self._render_ui())
+        self.focus()
+        log.debug(
+            "PermissionSelect.on_mount  can_focus=%s  focused_after=%r",
+            self.can_focus,
+            self.app.focused,
+        )
+        self.app.call_after_refresh(self._log_deferred_focus)
+
+    # 在下一帧记录焦点是否真正转移到本控件
+    def _log_deferred_focus(self) -> None:
+        log.debug(
+            "PermissionSelect.deferred_focus  app.focused=%r  has_focus=%s  focusable=%s",
+            self.app.focused,
+            self.has_focus,
+            self.focusable,
+        )
+
+    # 焦点到达时记录，用于确认 focus() 是否真正生效
+    def on_focus(self, event: events.Focus) -> None:
+        log.debug(
+            "PermissionSelect.on_focus  has_focus=%s  app.focused=%r",
+            self.has_focus, self.app.focused,
+        )
+
+    # 焦点离开时记录，用于追踪是否被其他控件抢走焦点
+    def on_blur(self, event: events.Blur) -> None:
+        log.debug("PermissionSelect.on_blur  app.focused=%r", self.app.focused)
+
+    # 生成带光标高亮的选项列表文本
+    def _render_ui(self) -> str:
+        lines: list[str] = []
+        for i, (_, label, key_hint) in enumerate(self._CHOICES):
+            if i == self._cursor:
+                lines.append(f"  [bold cyan]❯ {label}[/bold cyan]  [dim]{key_hint}[/dim]")
+            else:
+                lines.append(f"    {label}  [dim]{key_hint}[/dim]")
+        lines.append("[dim]  ↑↓ navigate   enter confirm[/dim]")
+        return "\n".join(lines)
+
+    # 方向键导航；快捷键直接选择；enter 确认光标位置
+    def on_key(self, event: events.Key) -> None:
+        log.debug("PermissionSelect.on_key  key=%r  char=%r", event.key, event.character)
+        key = event.key
+        if key in ("up", "k"):
+            event.stop()
+            self._cursor = (self._cursor - 1) % len(self._CHOICES)
+            self.update(self._render_ui())
+        elif key in ("down", "j"):
+            event.stop()
+            self._cursor = (self._cursor + 1) % len(self._CHOICES)
+            self.update(self._render_ui())
+        elif key == "enter":
+            event.stop()
+            self._pick(self._CHOICES[self._cursor][0])
+        else:
+            decision = self._KEY_MAP.get(key)
+            if decision is not None:
+                event.stop()
+                self._pick(decision)
+
+    # 发布决策消息，由宿主 App 负责 IPC 回复和控件清理
+    def _pick(self, decision: str) -> None:
+        log.debug("PermissionSelect._pick  decision=%s", decision)
+        if not self._decided:
+            self._decided = True
+            self.post_message(self.Decided(self, self._tool_use_id, decision))
+
+
+class PermissionBlock(Static):
+
+    _LABEL_MAP: dict[str, str] = {
+        "allow_once":   "allowed (once)",
+        "always_allow": "always allowed",
+        "deny_once":    "denied",
+        "always_deny":  "always denied",
+        "timeout":      "⏱ timed out",
+    }
+    LABEL_MAP = _LABEL_MAP
+
+    # 子类提交消息：用户作出权限决策时发布
+    class Resolved(Message):
+        # 记录审批摘要及其最终决策
+        def __init__(self, block: PermissionBlock, decision: str) -> None:
+            self.block = block
+            self.decision = decision
+            super().__init__()
+
+    # 初始化审批块，记录工具 ID、名称和参数预览
+    def __init__(self, tool_use_id: str, tool_name: str, param_preview: str) -> None:
+        self._tool_use_id = tool_use_id
+        self._tool_name = tool_name
+        self._param_preview = param_preview
+        self._resolved = False
+        super().__init__(self._pending_text(), classes="log-line")
+
+    # 对工具名称和参数转义后生成待审批摘要
+    def _pending_text(self) -> str:
+        preview = f"  [dim]{escape(self._param_preview)}[/dim]" if self._param_preview else ""
+        return f"[bold red]? permission[/bold red]  [bold]{escape(self._tool_name)}[/bold]{preview}"
+
+    # 将块收缩为单行摘要并发布 Resolved 消息
+    def _resolve(self, decision: str) -> None:
+        if self._resolved:
+            return
+        self._resolved = True
+        allowed = decision in ("allow_once", "always_allow")
+        icon = "[bold green]✓[/bold green]" if allowed else "[bold red]✗[/bold red]"
+        label = self._LABEL_MAP.get(decision, decision)
+        preview = f"  [dim]{escape(self._param_preview)}[/dim]" if self._param_preview else ""
+        self.update(
+            f"{icon} permission  [bold]{escape(self._tool_name)}[/bold]{preview}  "
+            f"[dim]{escape(label)}[/dim]"
+        )
+        self.post_message(self.Resolved(self, decision))
 
 
 class ChatTextArea(TextArea):
@@ -210,6 +383,9 @@ class KamaTuiApp(App[None]):
         self._current_llm_run: str | None = None
         self._llm_streams: dict[str, LLMStreamBlock] = {}
         self._pending_tool_blocks: dict[tuple[str, str], ToolCallBlock] = {}
+        self._pending_permission_blocks: dict[str, PermissionBlock] = {}
+        self._permission_runs: dict[str, str] = {}
+        self._permission_selects: dict[str, PermissionSelect] = {}
         self._last_sequences: dict[str, int] = {}
         self._last_run_id = replay_run_id
         self._session_id: str | None = None
@@ -253,11 +429,15 @@ class KamaTuiApp(App[None]):
     def _refresh_prompt(self) -> None:
         prompt = self._prompt()
         if prompt is not None and prompt.is_attached:
-            prompt.disabled = self._client is None or self._busy or self._session_closed
+            prompt.disabled = (
+                self._client is None or self._busy or self._session_closed
+                or bool(self._pending_permission_blocks)
+            )
             prompt.read_only = prompt.disabled
             prompt.border_title = (
                 "session closed" if self._session_closed
                 else "disconnected, retrying..." if self._client is None
+                else "permission required" if self._pending_permission_blocks
                 else "agent is working..." if self._busy
                 else "输入消息 — Enter 发送，Shift/Alt+Enter 换行，Ctrl+Q 退出"
             )
@@ -268,12 +448,56 @@ class KamaTuiApp(App[None]):
             else "running" if self._busy else "ready"
         )
 
+    # 审批控件失去焦点时仍支持快捷键，其他按键继续交给原界面处理
+    def on_key(self, event: events.Key) -> None:
+        select = next(iter(self._permission_selects.values()), None)
+        if select is not None and select.is_attached and not select.has_focus:
+            select.on_key(event)
+
+    # 将审批选项挂载到输入框前，避免滚动日志容器抢走焦点
+    def _mount_permission_select(self, select: PermissionSelect) -> None:
+        self.mount(select, before="#prompt")
+
+    # 根据服务器最终结果收起指定审批，并保留当前会话的 busy 状态
+    def _resolve_permission(self, tool_use_id: str, decision: str) -> None:
+        block = self._pending_permission_blocks.pop(tool_use_id, None)
+        self._permission_runs.pop(tool_use_id, None)
+        if block is not None:
+            block._resolve(decision)
+        select = self._permission_selects.pop(tool_use_id, None)
+        if select is not None:
+            select.remove()
+        self._refresh_prompt()
+        next_select = next(iter(self._permission_selects.values()), None)
+        if next_select is not None:
+            next_select.focus()
+
+    # 在后台 Run 等待期间，通过同一条 IPC 连接提交用户的审批决定
+    async def on_permission_select_decided(self, msg: PermissionSelect.Decided) -> None:
+        if msg.tool_use_id not in self._pending_permission_blocks:
+            return
+        if self._client is None:
+            msg.widget._decided = False
+            return
+        try:
+            await self._client.send_command(
+                "permission.respond", {"tool_use_id": msg.tool_use_id, "decision": msg.decision},
+            )
+        except (IpcError, OSError, TimeoutError, RuntimeError) as exc:
+            msg.widget._decided = False
+            self._append(Static(f"[red]approval error: {escape(str(exc))}[/red]"))
+            return
+        self._resolve_permission(msg.tool_use_id, msg.decision)
+
     # 提交一轮聊天并立即返回消息循环，模型运行期间仍可处理键盘事件
     async def on_chat_text_area_submitted(self, event: ChatTextArea.Submitted) -> None:
         content = event.value.strip()
         if not content:
             return
-        if self._client is None or self._session_id is None or self._busy or self._session_closed:
+        if (
+            self._client is None or self._session_id is None or self._busy or self._session_closed
+            or self._pending_permission_blocks
+        ):
             self._append(Static("[yellow]agent busy or disconnected[/yellow]", classes="log-line"))
             return
         self._busy = True
@@ -372,7 +596,7 @@ class KamaTuiApp(App[None]):
                     "topics": ["run.*", "step.*", "tool.*", "llm.token", "llm.usage", "log.*"],
                     "scope": "global",
                 }
-                params["topics"].append("session.*")
+                params["topics"].extend(["session.*", "permission.*"])
                 if self._last_run_id is not None:
                     params["replay_from_run"] = self._last_run_id
                     params["after_seq"] = self._last_sequences.get(self._last_run_id, 0)
@@ -454,6 +678,27 @@ class KamaTuiApp(App[None]):
                 self._refresh_prompt()
             return
 
+        if t == "permission.requested":
+            tool_use_id = str(event.get("tool_use_id", ""))
+            if tool_use_id not in self._pending_permission_blocks:
+                permission_block = PermissionBlock(
+                    tool_use_id, str(event.get("tool_name", "")),
+                    str(event.get("param_preview", "")),
+                )
+                self._pending_permission_blocks[tool_use_id] = permission_block
+                self._permission_runs[tool_use_id] = run_id
+                self._append(permission_block)
+                select = PermissionSelect(tool_use_id)
+                self._permission_selects[tool_use_id] = select
+                self._mount_permission_select(select)
+                self._refresh_prompt()
+            return
+        if t in {"permission.granted", "permission.denied"}:
+            tool_use_id = str(event.get("tool_use_id", ""))
+            if tool_use_id in self._pending_permission_blocks:
+                self._resolve_permission(tool_use_id, str(event.get("decision", "denied")))
+            return
+
         if t == "llm.token":
             token = event.get("token", "")
             block = self._llm_streams.get(run_id)
@@ -511,10 +756,18 @@ class KamaTuiApp(App[None]):
             error_msg = str(event.get("error_message") or "")
             key = (run_id, tool_use_id)
             if key in self._pending_tool_blocks:
-                tc_done = self._pending_tool_blocks.pop(key)
-                tc_done.set_result(error_msg, elapsed_ms, is_error=True)
+                if event.get("will_retry", False):
+                    self._pending_tool_blocks[key].set_retry(
+                        error_msg, elapsed_ms, int(event.get("attempt") or 1),
+                    )
+                else:
+                    tc_done = self._pending_tool_blocks.pop(key)
+                    tc_done.set_result(error_msg, elapsed_ms, is_error=True)
 
         elif t == "run.finished":
+            for tool_use_id, pending_run in list(self._permission_runs.items()):
+                if pending_run == run_id:
+                    self._resolve_permission(tool_use_id, str(event.get("reason") or "cancelled"))
             status = event.get("status", "")
             steps = event.get("steps", 0)
             reason = escape(str(event.get("reason") or ""))

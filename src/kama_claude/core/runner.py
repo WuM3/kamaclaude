@@ -15,6 +15,7 @@ from kama_claude.core.events.writer import EventWriter
 from kama_claude.core.llm.base import LLMProvider
 from kama_claude.core.llm.provider import AnthropicProvider
 from kama_claude.core.loop import AgentLoop
+from kama_claude.core.permissions.manager import PermissionManager
 from kama_claude.core.runs import RUNS_DIR, new_run_id
 from kama_claude.core.session.model import Session
 from kama_claude.core.session.store import SessionStore
@@ -59,6 +60,7 @@ class AgentRunner:
         extra_handlers: list[EventHandler] | None = None,
         runs_dir: Path | None = None,
         trace: TraceWriter | None = None,
+        permission_manager: PermissionManager | None = None,
     ) -> None:
         self._config = config
         self._bus = bus
@@ -66,6 +68,7 @@ class AgentRunner:
         self._extra_handlers: list[EventHandler] = extra_handlers or []
         self._runs_dir = runs_dir or RUNS_DIR
         self._trace = trace
+        self._permission_manager = permission_manager
 
     # 注册八种内置工具；同一次运行的任务工具共享 TaskManager
     def _build_registry(
@@ -162,7 +165,11 @@ class AgentRunner:
                     TaskManager(run_path / ".tasks"),
                     session=session, store=store, run_id=run_id,
                 )
-                loop = AgentLoop(provider, registry, bus, on_messages=on_messages)
+                loop = AgentLoop(
+                    provider, registry, bus, on_messages=on_messages,
+                    permission_manager=self._permission_manager,
+                    session_id=session.id if session is not None else "",
+                )
                 # 把注册表交给 AgentLoop，后续每轮按工具名称取出已有对象调用。
 
                 await loop.run(context)

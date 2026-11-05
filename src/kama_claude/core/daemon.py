@@ -17,6 +17,8 @@ from kama_claude.core.bus.commands import (
     AgentRunResult,
     EventSubscribeCommand,
     EventSubscribeResult,
+    PermissionRespondCommand,
+    PermissionRespondResult,
     PingCommand,
     PongResult,
     SessionCloseCommand,
@@ -36,6 +38,7 @@ from kama_claude.core.ipc.protocol import HandlerError
 from kama_claude.core.ipc.replay import EventReplay
 from kama_claude.core.ipc.server import SocketServer, get_connection_writer
 from kama_claude.core.logging_setup import setup_logging
+from kama_claude.core.permissions.manager import PermissionManager
 from kama_claude.core.runs import events_file, new_run_id
 from kama_claude.core.session import SessionManager, SessionStore
 from kama_claude.core.trace.record import TraceRecord
@@ -63,13 +66,17 @@ class CoreApp:
         self._sessions_root = Path(
             os.environ.get("KAMA_SESSIONS_DIR", "~/.kama/sessions")
         ).expanduser()
+        self._permission_manager: PermissionManager | None = None
 
     # 为每轮消息创建 Runner，继续使用同一个总线和 Trace
     def _new_runner(self) -> AgentRunner:
         from kama_claude.core.runner import AgentRunner
 
         assert self._config is not None
-        return AgentRunner(self._config, bus=self._bus, trace=self._trace)
+        return AgentRunner(
+            self._config, bus=self._bus, trace=self._trace,
+            permission_manager=self._permission_manager,
+        )
 
     # 延迟创建会话管理器，兼容直接装配 Core 的现有测试和运行入口
     def _session_manager(self) -> SessionManager:
@@ -142,6 +149,14 @@ class CoreApp:
         cmd = SessionCloseCommand.model_validate(params)
         await self._session_manager().close(cmd.session_id)
         return SessionCloseResult(status="closed")
+
+    # 接收权限审批结果，唤醒工具调用中等待用户决定的协程
+    async def _permission_respond_handler(self, params: dict[str, Any]) -> PermissionRespondResult:
+        cmd = PermissionRespondCommand.model_validate(params)
+        if self._permission_manager is None:
+            raise HandlerError(-32603, "permission manager not initialized")
+        self._permission_manager.respond(cmd.tool_use_id, cmd.decision)
+        return PermissionRespondResult()
 
     # 读取后台任务结果；初始化等未预期异常也广播失败，避免客户端等待失联任务
     def _report_run_result(self, run_id: str, task: asyncio.Task[Any]) -> None:
@@ -240,6 +255,12 @@ class CoreApp:
         self._start_time = time.monotonic()
         self._config = get_config()
         setup_logging(self._config)
+        self._permission_manager = PermissionManager(
+            policy_file=Path(
+                os.environ.get("KAMA_POLICY_FILE", "~/.kama/policy.toml")
+            ).expanduser(),
+            timeout_s=self._config.permission.timeout_s,
+        )
 
         if self._config.trace.enabled:
             self._trace = TraceWriter(Path(self._config.trace.file).expanduser())
@@ -262,6 +283,7 @@ class CoreApp:
         server.register("session.send_message", self._session_send_handler)
         server.register("session.get_history", self._session_history_handler)
         server.register("session.close", self._session_close_handler)
+        server.register("permission.respond", self._permission_respond_handler)
 
         try:
             addr = await server.start()

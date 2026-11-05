@@ -7,6 +7,10 @@ from typing import Any
 from kama_claude.core.config import KamaConfig
 from kama_claude.core.ipc.client import IpcError, SocketClient
 
+_DECISION_MAP = {
+    "y": "allow_once", "a": "always_allow", "n": "deny_once", "d": "always_deny",
+}
+
 
 class ChatPrinter:
     # 初始化 chat 模式的流式输出状态
@@ -14,6 +18,8 @@ class ChatPrinter:
         self._inline = False
         self.session_id: str | None = None
         self._run_ids: set[str] = set()
+        self.pending_permission_id: str | None = None
+        self.permission_requested = asyncio.Event()
 
     # 若当前 LLM token 尚未换行，则补一个换行
     def _ensure_newline(self) -> None:
@@ -37,8 +43,20 @@ class ChatPrinter:
         elif t == "tool.call_started":
             self._ensure_newline()
             print(f"[tool] {event.get('tool_name', '')}")
+        elif t == "permission.requested":
+            self._ensure_newline()
+            print(f"[permission] {event.get('tool_name', '')}  {event.get('param_preview', '')}")
+            print("  y=allow once  a=always allow  n=deny once  d=always deny")
+            self.pending_permission_id = str(event["tool_use_id"])
+            self.permission_requested.set()
+        elif t in ("permission.granted", "permission.denied"):
+            if event.get("tool_use_id") == self.pending_permission_id:
+                self.pending_permission_id = None
+                self.permission_requested.clear()
         elif t == "session.waiting_for_input":
             self._ensure_newline()
+            self.pending_permission_id = None
+            self.permission_requested.clear()
             print("[waiting for input]")
         elif t == "session.closed":
             self._ensure_newline()
@@ -49,6 +67,44 @@ class ChatPrinter:
 async def _readline(prompt: str) -> str:
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(None, input, prompt)
+
+
+# 等待本轮 RPC 完成，同时允许用户在工具执行前输入权限审批决定
+async def _send_turn(
+    client: SocketClient, session_id: str, content: str, printer: ChatPrinter,
+) -> None:
+    task = asyncio.create_task(client.send_command(
+        "session.send_message", {"session_id": session_id, "content": content},
+    ))
+    try:
+        while not task.done():
+            requested = asyncio.create_task(printer.permission_requested.wait())
+            try:
+                done, _ = await asyncio.wait({task, requested}, return_when=asyncio.FIRST_COMPLETED)
+                if task in done:
+                    break
+            finally:
+                requested.cancel()
+                await asyncio.gather(requested, return_exceptions=True)
+            tool_use_id = printer.pending_permission_id
+            if tool_use_id is None:
+                continue
+            choice = (await _readline("permission> ")).strip().lower()
+            decision = _DECISION_MAP.get(choice)
+            if decision is None:
+                print("enter y, a, n or d")
+                continue
+            if printer.pending_permission_id == tool_use_id:
+                printer.pending_permission_id = None
+                printer.permission_requested.clear()
+                await client.send_command(
+                    "permission.respond", {"tool_use_id": tool_use_id, "decision": decision},
+                )
+        await task
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 # 异步核心：创建 chat session，循环读取用户输入并发送到 daemon
@@ -69,7 +125,7 @@ async def _chat_async(config: KamaConfig) -> int:
         await client.send_command(
             "event.subscribe",
             {
-                "topics": ["session.*", "run.*", "tool.*", "llm.token"],
+                "topics": ["session.*", "run.*", "tool.*", "llm.token", "permission.*"],
                 "scope": "global",
             },
         )
@@ -87,11 +143,8 @@ async def _chat_async(config: KamaConfig) -> int:
             content = line.strip()
             if not content:
                 continue
-            # 本轮 RPC 返回后才读下一条键盘输入；进度在等待期间由上面的接收循环打印。
-            await client.send_command(
-                "session.send_message",
-                {"session_id": session_id, "content": content},
-            )
+            # 等本轮完成再读下一条聊天输入；工具审批输入由 _send_turn 单独处理。
+            await _send_turn(client, session_id, content, printer)
 
         await client.send_command("session.close", {"session_id": session_id})
     except (IpcError, OSError, TimeoutError) as e:

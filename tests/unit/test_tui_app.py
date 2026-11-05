@@ -347,3 +347,28 @@ def test_tool_results_and_cancellation_are_scoped_to_run() -> None:
     assert second._finished and second._is_error
     assert second._output == "cancelled"
     assert not app._pending_tool_blocks
+
+
+# 功能：工具重试期间保留同一个展示块，后续成功覆盖中间失败并显示最终结果
+# 设计：交错发送 started、可重试 failed、finished，复现 S3 工具块遇到 S5 重试事件后的回退
+def test_retry_keeps_tool_block_until_final_result() -> None:
+    app = KamaTuiApp("127.0.0.1", 9999)
+    blocks: list[Widget] = []
+    app._append = blocks.append
+    app._handle_event({
+        "type": "tool.call_started", "run_id": "r", "tool_use_id": "t", "tool_name": "bash",
+    })
+    app._handle_event({
+        "type": "tool.call_failed", "run_id": "r", "tool_use_id": "t", "error_class": "runtime_error",
+        "error_message": "temporary", "attempt": 1, "will_retry": True,
+    })
+    block = blocks[0]
+    assert isinstance(block, ToolCallBlock)
+    assert not block._finished
+    assert "retrying" in block._summary()
+    app._handle_event({
+        "type": "tool.call_finished", "run_id": "r", "tool_use_id": "t", "output": "success",
+    })
+    assert len(blocks) == 1 and block._finished and not block._is_error
+    assert block._output == "success"
+    assert not app._pending_tool_blocks

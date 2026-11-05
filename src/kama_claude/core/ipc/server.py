@@ -142,18 +142,33 @@ class SocketServer:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
-        while True:
+        pending: set[asyncio.Task[None]] = set()
+
+        # 每条请求独立处理，长会话等待期间仍能在同一连接接收审批响应
+        async def dispatch(line: bytes) -> None:
             try:
-                line = await reader.readline()
-            except ValueError:
-                # StreamReader.readline() 会将超出行长限制转换为 ValueError。
-                await self._send(writer, make_error(None, INVALID_REQUEST, "Request too large"))
-                return
+                await self._handle_line(line, writer)
+            except OSError:
+                logger.debug("client disconnected before RPC response")
 
-            if not line or self._closing:
-                return
+        try:
+            while True:
+                try:
+                    line = await reader.readline()
+                except ValueError:
+                    await self._send(writer, make_error(None, INVALID_REQUEST, "Request too large"))
+                    return
 
-            await self._handle_line(line, writer)
+                if not line or self._closing:
+                    return
+                task = asyncio.create_task(dispatch(line))
+                pending.add(task)
+                task.add_done_callback(pending.discard)
+        finally:
+            # 只回收连接侧等待任务；Core 用 shield 保护的 Run 会继续执行。
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
 
     # 解析单行 JSON-RPC 请求并调用对应 handler，将结果或错误写回客户端
     async def _handle_line(self, line: bytes, writer: asyncio.StreamWriter) -> None:
