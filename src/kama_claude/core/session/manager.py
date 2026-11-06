@@ -20,6 +20,8 @@ from kama_claude.core.session.model import Session, SessionMode, SessionStatus
 from kama_claude.core.session.store import SessionStore
 
 if TYPE_CHECKING:
+    from kama_claude.core.bus.commands import SessionCompactResult
+    from kama_claude.core.llm.base import LLMProvider
     from kama_claude.core.runner import AgentRunner
 
 SESSION_NOT_FOUND = -32010
@@ -39,10 +41,15 @@ class SessionManager:
         store: SessionStore,
         runner_factory: Callable[[], AgentRunner],
         bus: EventBus,
+        provider: LLMProvider | None = None,
+        *,
+        provider_factory: Callable[[], LLMProvider] | None = None,
     ) -> None:
         self._store = store
         self._runner_factory = runner_factory
         self._bus = bus
+        self._provider = provider
+        self._provider_factory = provider_factory
         # 两张表都只存在于当前 Core 的内存；S4 启动时不会从 meta.json 重建旧会话。
         self._sessions: dict[str, Session] = {}
         self._locks: dict[str, asyncio.Lock] = {}
@@ -141,6 +148,38 @@ class SessionManager:
             session.updated_at = _now()
             self._store.write_meta(session)
             await self._bus.publish(SessionClosedEvent(session_id=sid, ts=session.updated_at))
+
+    # 在会话锁保护下手动摘要并替换磁盘历史
+    async def compact(self, sid: str, focus: str = "") -> SessionCompactResult:
+        session = self._get_session(sid)
+        lock = self._locks[sid]
+        if lock.locked():
+            raise HandlerError(SESSION_BUSY, "session busy")
+        async with lock:
+            if session.status == "closed":
+                raise HandlerError(SESSION_CLOSED, "session already closed")
+            from kama_claude.core.bus.commands import SessionCompactResult
+            from kama_claude.core.compact.compactor import Compactor
+            provider = self._provider
+            if provider is None and self._provider_factory is not None:
+                provider = self._provider_factory()
+            if provider is None:
+                raise HandlerError(-32020, "provider not available for compaction")
+            messages = self._store.read_messages(sid)
+            session_dir = self._store.session_dir(sid)
+            compactor = Compactor(self._bus, session_dir, sid)
+            result = await compactor.compact_messages(messages, provider, focus=focus)
+            if result is None:
+                raise HandlerError(-32021, "compaction failed or not beneficial")
+            self._store.write_compacted(sid, [
+                {"role": "user", "content": result.summary_text},
+                {"role": "assistant", "content": "Understood, I'll continue from this summary."},
+            ])
+            return SessionCompactResult(
+                summary_tokens=result.summary_tokens,
+                saved_tokens=max(0, result.original_token_estimate - result.summary_tokens),
+            )
+
 
     # 读取指定 session 的完整 thread 历史
     async def get_history(self, sid: str) -> list[dict[str, Any]]:

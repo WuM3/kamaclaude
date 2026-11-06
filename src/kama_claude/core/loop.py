@@ -14,6 +14,7 @@ from kama_claude.core.tools.invocation import invoke_tool
 from kama_claude.core.tools.registry import ToolRegistry
 
 if TYPE_CHECKING:
+    from kama_claude.core.compact.compactor import Compactor
     from kama_claude.core.permissions.manager import PermissionManager
 
 logger = logging.getLogger(__name__)
@@ -34,6 +35,8 @@ class AgentLoop:
         on_messages: Callable[[list[dict[str, Any]]], None] | None = None,
         permission_manager: PermissionManager | None = None,
         session_id: str = "",
+        compactor: Compactor | None = None,
+        compact_threshold: float = 0.0,
     ) -> None:
         self._provider = provider
         self._registry = registry
@@ -41,6 +44,8 @@ class AgentLoop:
         self._on_messages = on_messages
         self._permission_manager = permission_manager
         self._session_id = session_id
+        self._compactor = compactor
+        self._compact_threshold = compact_threshold
 
     # 在消息形成时写入会话；没有 Session 的 Runner 没有此回调。
     def _persist_messages(self, messages: list[dict[str, Any]]) -> None:
@@ -115,12 +120,30 @@ class AgentLoop:
                         # 下次恢复由 Store 跳过未完整配对的工具交互。
                         self._persist_messages(context.messages[result_start:])
 
+                elif response.stop_reason == "max_tokens" and response.tool_calls:
+                    result_start = len(context.messages)
+                    for tc in response.tool_calls:
+                        context.add_tool_result(
+                            tc.id, "Output token limit reached; retry this tool in smaller steps.",
+                            is_error=True,
+                        )
+                    self._persist_messages(context.messages[result_start:])
+
                 # 同一轮既完成目标又到达上限时，以完成目标为准。
                 if response.stop_reason == "end_turn":
                     context.result = response.text or ""
                     context.mark_success()
                 elif context.step >= context.max_steps:
                     context.mark_failed("exceeded_max_steps")
+
+                # 全部工具结果已经追加并落盘之后，才可用摘要替换本轮内存历史。
+                if (
+                    not context.is_done() and response.stop_reason == "tool_use"
+                    and self._compactor is not None and self._compact_threshold > 0
+                    and response.usage is not None
+                    and response.usage.context_pct >= self._compact_threshold
+                ):
+                    await self._compactor.compact(context, self._provider)
             except asyncio.CancelledError:
                 context.mark_failed("cancelled")
                 raise

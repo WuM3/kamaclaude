@@ -8,6 +8,7 @@ from functools import partial
 from pathlib import Path
 
 from kama_claude.core.bus.events import RunFinishedEvent, RunStartedEvent
+from kama_claude.core.compact.compactor import Compactor
 from kama_claude.core.config import KamaConfig
 from kama_claude.core.context import ExecutionContext
 from kama_claude.core.events.bus import EventBus, EventHandler
@@ -15,6 +16,7 @@ from kama_claude.core.events.writer import EventWriter
 from kama_claude.core.llm.base import LLMProvider
 from kama_claude.core.llm.provider import AnthropicProvider
 from kama_claude.core.loop import AgentLoop
+from kama_claude.core.memory.loader import load_context_file
 from kama_claude.core.permissions.manager import PermissionManager
 from kama_claude.core.runs import RUNS_DIR, new_run_id
 from kama_claude.core.session.model import Session
@@ -134,6 +136,8 @@ class AgentRunner:
             max_steps=self._config.agent.max_steps,
             prefill_messages=history,
             session_notes=notes,
+            global_context=load_context_file(Path("~/.kama/context.md").expanduser()),
+            project_context=load_context_file(Path(".kama/context.md")),
         )
         on_messages = (
             # partial 先填好会话 ID 和 Run ID，返回一个待调用的函数，此刻还没写入消息。
@@ -169,6 +173,12 @@ class AgentRunner:
                     provider, registry, bus, on_messages=on_messages,
                     permission_manager=self._permission_manager,
                     session_id=session.id if session is not None else "",
+                    compactor=Compactor(
+                        bus, store.session_dir(session.id)
+                        if session is not None and store is not None else run_path,
+                        session.id if session is not None else "",
+                    ),
+                    compact_threshold=self._config.compaction.auto_threshold,
                 )
                 # 把注册表交给 AgentLoop，后续每轮按工具名称取出已有对象调用。
 

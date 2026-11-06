@@ -11,6 +11,8 @@ class ExecutionContext:
     max_steps: int
     prefill_messages: list[dict[str, Any]] = field(default_factory=list)
     session_notes: str = ""
+    global_context: str = ""
+    project_context: str = ""
     messages: list[dict[str, Any]] = field(default_factory=list)
     step: int = 0
     status: str = "running"  # "running" | "success" | "failed"
@@ -27,16 +29,18 @@ class ExecutionContext:
 
     # 返回当前 run 的 system prompt，必要时注入 session notes
     def system_prompt(self, base: str) -> str:
-        # 读 notes.md 的是 Runner；这里仅把本轮已读到的笔记拼成字符串交给 Provider。
-        # note_save 更新文件后不会自动改这个属性，最新笔记在下个 Run 启动时读入。
-        if not self.session_notes.strip():
-            return base
-        return (
-            base
-            + "\n\n## Session Notes\n"
-            + self.session_notes.strip()
-            + "\n\nRemember important durable facts by calling note_save."
-        )
+        parts = [base]
+        if self.global_context.strip():
+            parts.append("\n\n## Global Context\n" + self.global_context.strip())
+        if self.project_context.strip():
+            parts.append("\n\n## Project Context\n" + self.project_context.strip())
+        if self.session_notes.strip():
+            parts.append(
+                "\n\n## Session Notes\n"
+                + self.session_notes.strip()
+                + "\n\nRemember important durable facts by calling note_save."
+            )
+        return "".join(parts)
 
     # 将 LLM 响应的 content blocks 追加为 assistant 消息
     def add_assistant_message(self, content: list[Any]) -> None:

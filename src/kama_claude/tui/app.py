@@ -392,6 +392,7 @@ class KamaTuiApp(App[None]):
         self._session_closed = False
         self._active_run_id: str | None = None
         self._busy = False
+        self._last_context_pct = 0.0
         self._send_task: asyncio.Task[None] | None = None
 
     # 创建连接状态、终端滚动区和目标输入框
@@ -500,10 +501,54 @@ class KamaTuiApp(App[None]):
         if self._permission_selects.get(msg.tool_use_id) is msg.widget:
             self._resolve_permission(msg.tool_use_id, msg.decision)
 
+    # 生成窗口水位显示条
+    def _render_ctx_bar(self, pct: float) -> str:
+        filled = int(pct * 20)
+        bar = "█" * filled + "░" * (20 - filled)
+        label = f"ctx:{pct * 100:.1f}%"
+        if pct >= 0.85:
+            color = "bold red"
+        elif pct >= 0.70:
+            color = "yellow"
+        else:
+            color = "dim"
+        return f"[{color}]{label} {bar}[/{color}]"
+
+
+    # 手动压缩当前会话并显示结果
+    async def _do_compact(self) -> None:
+        if self._client is None or self._session_id is None:
+            return
+        self._append(Static("[dim]⚡ compacting context...[/dim]", classes="log-line"))
+        try:
+            result = await self._client.send_command(
+                "session.compact",
+                {"session_id": self._session_id, "focus": ""},
+            )
+            summary_tokens = result.get("summary_tokens", 0)
+            saved_tokens = result.get("saved_tokens", 0)
+            self._last_context_pct = 0.0
+            self._append(Static(
+                f"[bold cyan]⚡ Context compacted[/bold cyan]"
+                f"  [dim]summary={summary_tokens} tokens  saved≈{saved_tokens} tokens[/dim]",
+                classes="log-line",
+            ))
+        except (IpcError, RuntimeError, OSError) as e:
+            self._append(Static(f"[red]compact error: {e}[/red]", classes="log-line"))
+
+
     # 提交一轮聊天并立即返回消息循环，模型运行期间仍可处理键盘事件
     async def on_chat_text_area_submitted(self, event: ChatTextArea.Submitted) -> None:
         content = event.value.strip()
         if not content:
+            return
+        if content == "/compact":
+            if (
+                self._client is not None and self._session_id is not None
+                and not self._busy and not self._session_closed
+            ):
+                event.text_area.text = ""
+                self.run_worker(self._do_compact(), name="compact", exclusive=False)
             return
         if (
             self._client is None or self._session_id is None or self._busy or self._session_closed
@@ -607,7 +652,7 @@ class KamaTuiApp(App[None]):
                     "topics": ["run.*", "step.*", "tool.*", "llm.token", "llm.usage", "log.*"],
                     "scope": "global",
                 }
-                params["topics"].extend(["session.*", "permission.*"])
+                params["topics"].extend(["session.*", "permission.*", "context.*"])
                 if self._last_run_id is not None:
                     params["replay_from_run"] = self._last_run_id
                     params["after_seq"] = self._last_sequences.get(self._last_run_id, 0)
@@ -803,12 +848,23 @@ class KamaTuiApp(App[None]):
                 ))
 
         elif t == "llm.usage":
+            self._last_context_pct = float(event.get("context_pct") or 0)
             self._append(Static(
                 f"[dim]  tokens  "
                 f"in={event.get('input_tokens')} "
                 f"out={event.get('output_tokens')} "
-                f"cache={event.get('cache_read_input_tokens')}[/dim]",
+                f"cache={event.get('cache_read_input_tokens')}[/dim]  "
+                f"{self._render_ctx_bar(self._last_context_pct)}",
                 classes="usage",
+            ))
+
+        elif t == "context.compacted":
+            self._last_context_pct = 0.0
+            self._append(Static(
+                f"[bold cyan]Context compacted[/bold cyan]  "
+                f"original≈{event.get('original_tokens')} "
+                f"tokens → summary={event.get('summary_tokens')} tokens",
+                classes="log-line",
             ))
 
         elif t == "log.line":

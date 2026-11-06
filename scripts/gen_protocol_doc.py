@@ -16,6 +16,8 @@ from kama_claude.core.bus.commands import (
     PongResult,
     SessionCloseCommand,
     SessionCloseResult,
+    SessionCompactCommand,
+    SessionCompactResult,
     SessionCreateCommand,
     SessionCreateResult,
     SessionGetHistoryCommand,
@@ -25,6 +27,7 @@ from kama_claude.core.bus.commands import (
 )
 from kama_claude.core.bus.envelope import EventPushEnvelope
 from kama_claude.core.bus.events import (
+    ContextCompactedEvent,
     CoreStartedEvent,
     LlmModelSelectedEvent,
     LlmTokenEvent,
@@ -192,6 +195,10 @@ def generate() -> str:
         _model_section("SessionCloseCommand", SessionCloseCommand),
         "\n",
         _model_section("SessionCloseResult", SessionCloseResult),
+        "\n",
+        _model_section("SessionCompactCommand", SessionCompactCommand),
+        "\n",
+        _model_section("SessionCompactResult", SessionCompactResult),
         "\n## Server Push\n\n",
         "Events pushed from daemon to subscribed clients over the same TCP connection.\n\n",
         _model_section("EventPushEnvelope", EventPushEnvelope, event_push_example),
@@ -257,6 +264,8 @@ def generate() -> str:
         "\n",
         _model_section("SessionClosedEvent", SessionClosedEvent,
             {"type": "session.closed", "session_id": session_id, "ts": ts}),
+        "\n",
+        _model_section("ContextCompactedEvent", ContextCompactedEvent),
         "\n## Error Codes\n\n",
         "| Code | Name | Meaning |\n",
         "|------|------|---------|\n",

@@ -23,6 +23,8 @@ from kama_claude.core.bus.commands import (
     PongResult,
     SessionCloseCommand,
     SessionCloseResult,
+    SessionCompactCommand,
+    SessionCompactResult,
     SessionCreateCommand,
     SessionCreateResult,
     SessionGetHistoryCommand,
@@ -45,6 +47,7 @@ from kama_claude.core.trace.record import TraceRecord
 from kama_claude.core.trace.writer import TraceWriter
 
 if TYPE_CHECKING:
+    from kama_claude.core.llm.base import LLMProvider
     from kama_claude.core.runner import AgentRunner
 
 logger = logging.getLogger(__name__)
@@ -85,8 +88,24 @@ class CoreApp:
             # self._new_runner 没有括号：这里只保存“创建 Runner 的方法”，还没启动模型。
             self._sessions = SessionManager(
                 SessionStore(self._sessions_root), runner_factory=self._new_runner, bus=self._bus,
+                provider_factory=self._new_compact_provider,
             )
         return self._sessions
+
+    # 到手动压缩时才创建模型客户端，保持无密钥时 daemon 仍可启动和 ping
+    def _new_compact_provider(self) -> LLMProvider:
+        from kama_claude.core.llm.provider import AnthropicProvider
+
+        assert self._config is not None
+        try:
+            return AnthropicProvider(self._config.llm.default_model)
+        except SystemExit as exc:
+            raise HandlerError(-32020, "provider not available for compaction") from exc
+
+    # 接收手动压缩请求，返回摘要大小与节省估计
+    async def _session_compact_handler(self, params: dict[str, Any]) -> SessionCompactResult:
+        cmd = SessionCompactCommand.model_validate(params)
+        return await self._session_manager().compact(cmd.session_id, cmd.focus)
 
     # 托管会话运行并记录后台结果，客户端断线不会取消 Core 中的任务
     def _start_session_run(self, sid: str, content: str) -> tuple[str, asyncio.Task[str]]:
@@ -283,6 +302,7 @@ class CoreApp:
         server.register("session.send_message", self._session_send_handler)
         server.register("session.get_history", self._session_history_handler)
         server.register("session.close", self._session_close_handler)
+        server.register("session.compact", self._session_compact_handler)
         server.register("permission.respond", self._permission_respond_handler)
 
         try:

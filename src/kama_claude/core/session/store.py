@@ -119,8 +119,9 @@ class SessionStore:
             # 读取时去掉本地记录字段，不能把整条 JSONL（含 ts/run_id）直接发给模型 API。
             messages.append({"role": role, "content": content})
 
-        # 这里只清理损坏或未配对的交互，没有“保留最后 N 条”的窗口或自动摘要。
-        return self._trim_orphan_tool_use(messages)
+        from kama_claude.core.compact.budget import truncate_tool_results
+
+        return truncate_tool_results(self._trim_orphan_tool_use(messages))
 
     # 工具调用与紧随其后的整批结果原子恢复；不完整交互保留在磁盘，不发给模型。
     def _trim_orphan_tool_use(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -171,6 +172,19 @@ class SessionStore:
                 continue
             clean.append(msg)
         return clean
+
+    # 备份原始 thread 后写入摘要消息对
+    def write_compacted(self, sid: str, messages: list[dict[str, Any]]) -> None:
+        path = self.session_dir(sid) / "thread.jsonl"
+        ts_str = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
+        bak = self.session_dir(sid) / f"thread_{ts_str}.jsonl.bak"
+        if path.exists():
+            path.rename(bak)
+        with path.open("w", encoding="utf-8") as f:
+            for msg in messages:
+                row: dict[str, Any] = {"ts": _now(), "role": msg["role"], "content": msg["content"]}
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
 
     # 读取 notes.md 全文，文件不存在时返回空字符串
     def read_notes(self, sid: str) -> str:
