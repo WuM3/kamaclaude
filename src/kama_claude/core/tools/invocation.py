@@ -19,7 +19,7 @@ from kama_claude.core.events.bus import EventBus
 from kama_claude.core.llm.types import ToolCallBlock
 from kama_claude.core.tools.base import ToolResult
 from kama_claude.core.tools.errors import RateLimitedError
-from kama_claude.core.tools.registry import ToolRegistry
+from kama_claude.core.tools.registry import ToolCallConflictError, ToolRegistry
 
 if TYPE_CHECKING:
     from kama_claude.core.permissions.manager import PermissionManager
@@ -73,6 +73,29 @@ async def invoke_tool(
     permission_manager: PermissionManager | None = None,
     session_id: str = "",
 ) -> ToolResult:
+    try:
+        return await registry.invoke_once(
+            run_id, tool_call,
+            lambda: _invoke_tool(
+                registry, tool_call, bus, run_id, timeout,
+                permission_manager=permission_manager, session_id=session_id,
+            ),
+        )
+    except ToolCallConflictError as exc:
+        return await _fail(bus, run_id, tool_call, "schema_error", str(exc), 0)
+
+
+# 同一逻辑调用只进入一次；内部的重试仍使用原来的调用 ID 和已经批准的参数。
+async def _invoke_tool(
+    registry: ToolRegistry,
+    tool_call: ToolCallBlock,
+    bus: EventBus,
+    run_id: str,
+    timeout: float,
+    *,
+    permission_manager: PermissionManager | None,
+    session_id: str,
+) -> ToolResult:
     t0 = time.monotonic()
 
     await bus.publish(
@@ -106,9 +129,12 @@ async def invoke_tool(
             "schema_error", f"missing required parameters: {', '.join(missing)}", elapsed(),
         )
 
+    params = dict(tool_call.input)
     if tool.params_model is not None:
         try:
-            tool.params_model.model_validate(dict(tool_call.input))
+            # model_validate 返回校验后的模型：补默认值、转换合法类型、忽略多余字段。
+            # 审批和执行都用它导出的同一份参数，避免“用户批准的”和“工具执行的”不一致。
+            params = tool.params_model.model_validate(params).model_dump()
         except ValidationError as exc:
             return await _fail(
                 bus, run_id, tool_call,
@@ -123,7 +149,7 @@ async def invoke_tool(
         allowed, decision = await permission_manager.check_and_wait(
             tool_use_id=tool_call.id,
             tool_name=tool_call.name,
-            params=dict(tool_call.input),
+            params=params,
             session_id=session_id,
             event_emitter=_emit_permission,
         )
@@ -147,6 +173,12 @@ async def invoke_tool(
                         ts=_now(),
                     )
                 )
+            if decision == "timeout":
+                return await _fail(
+                    bus, run_id, tool_call,
+                    "timeout", "Permission approval timed out; the tool was not executed.",
+                    elapsed(),
+                )
             return await _fail(
                 bus, run_id, tool_call,
                 "permission_denied",
@@ -161,26 +193,8 @@ async def invoke_tool(
 
         try:
             result = await asyncio.wait_for(
-                tool.invoke(dict(tool_call.input)), timeout=timeout
+                tool.invoke(dict(params)), timeout=timeout
             )
-            ms = elapsed()
-
-            if result.is_error:
-                error_class = result.error_type or "runtime_error"
-                error_message = result.content
-            else:
-                await bus.publish(
-                    ToolCallFinishedEvent(
-                        run_id=run_id,
-                        tool_use_id=tool_call.id,
-                        tool_name=tool_call.name,
-                        elapsed_ms=ms,
-                        output=result.content,
-                        ts=_now(),
-                    )
-                )
-                return result
-
         except RateLimitedError as exc:
             error_class = "rate_limited"
             error_message = str(exc)
@@ -193,11 +207,28 @@ async def invoke_tool(
         except Exception as exc:
             error_class = "runtime_error"
             error_message = str(exc)
+        else:
+            if result.is_error:
+                error_class = result.error_type or "runtime_error"
+                error_message = result.content
+            else:
+                # 发布事件不是执行工具的一部分。记录器或界面发送失败时，不能重做已成功的操作。
+                await bus.publish(
+                    ToolCallFinishedEvent(
+                        run_id=run_id,
+                        tool_use_id=tool_call.id,
+                        tool_name=tool_call.name,
+                        elapsed_ms=elapsed(),
+                        output=result.content,
+                        ts=_now(),
+                    )
+                )
+                return result
 
         assert error_class is not None and error_message is not None
         ms = elapsed()
 
-        if error_class in _RETRYABLE and attempt <= _MAX_RETRIES:
+        if tool.retry_safe and error_class in _RETRYABLE and attempt <= _MAX_RETRIES:
             await bus.publish(
                 ToolCallFailedEvent(
                     run_id=run_id,

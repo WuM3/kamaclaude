@@ -1,11 +1,56 @@
 from __future__ import annotations
 
-from kama_claude.core.tools.base import BaseTool
+import asyncio
+from collections.abc import Awaitable, Callable
+from copy import deepcopy
+from dataclasses import dataclass
+
+from kama_claude.core.llm.types import ToolCallBlock
+from kama_claude.core.tools.base import BaseTool, ToolResult
+
+
+class ToolCallConflictError(ValueError):
+    """同一 run 中，一个 tool_use_id 被用于不同的调用。"""
+
+
+@dataclass
+class _Invocation:
+    tool_name: str
+    params: dict[str, object]
+    task: asyncio.Task[ToolResult]
 
 
 class ToolRegistry:
     def __init__(self) -> None:
         self._tools: dict[str, BaseTool] = {}
+        self._invocations: dict[tuple[str, str], _Invocation] = {}
+
+    # Runner 每轮新建 Registry；(run_id, tool_use_id) 是本轮工具调用的幂等键。
+    # 同一个请求重复进入时，共用正在执行的 Task 或已完成结果，不再次审批、写文件或创建任务。
+    # 这只是进程内保护，不承诺进程崩溃后的恢复。
+    async def invoke_once(
+        self,
+        run_id: str,
+        tool_call: ToolCallBlock,
+        invoke: Callable[[], Awaitable[ToolResult]],
+    ) -> ToolResult:
+        key = (run_id, tool_call.id)
+        previous = self._invocations.get(key)
+        if previous is None:
+            async def execute() -> ToolResult:
+                return await invoke()
+
+            previous = _Invocation(
+                tool_name=tool_call.name,
+                params=deepcopy(tool_call.input),
+                task=asyncio.create_task(execute()),
+            )
+            self._invocations[key] = previous
+        elif previous.tool_name != tool_call.name or previous.params != tool_call.input:
+            raise ToolCallConflictError(
+                f"tool_use_id {tool_call.id!r} was already used with different arguments"
+            )
+        return await previous.task
 
     # 注册工具；同名覆盖
     def register(self, tool: BaseTool) -> None:

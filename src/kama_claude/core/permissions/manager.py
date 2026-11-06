@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import logging
+import math
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -44,7 +45,7 @@ class PermissionManager:
         policy_file: Path | None = None,
         timeout_s: float = 60.0,
     ) -> None:
-        self._policies: dict[str, ToolPolicy] = policies or dict(DEFAULT_POLICIES)
+        self._policies = dict(DEFAULT_POLICIES if policies is None else policies)
         # tool_use_id → pending Future + metadata
         self._pending: dict[str, _PendingRequest] = {}
         # (session_id, tool_name) → "allow" | "deny"（session 内存，重启丢失）
@@ -54,13 +55,16 @@ class PermissionManager:
         self._persistent_always: dict[str, str] = (
             load_policy_file(policy_file) if policy_file is not None else {}
         )
+        if not math.isfinite(timeout_s) or timeout_s < 0:
+            raise ValueError("permission timeout_s must be finite and non-negative")
         # 0 表示不超时
         self._timeout_s = timeout_s
 
     # 对工具名 + 参数执行 4 层静态评估，不挂起
     def evaluate(self, tool_name: str, params: dict[str, Any]) -> PermissionDecision:
         from kama_claude.core.permissions.policy import evaluate
-        policy = self._policies.get(tool_name)
+        # 显式传入的策略表就是完整配置；未登记工具统一 ASK，与 check_and_wait 保持一致。
+        policy = self._policies.get(tool_name, ToolPolicy(default=PermissionDecision.ASK))
         return evaluate(tool_name, params, policy)
 
     # 检查权限；如需 ask 则向客户端发事件并等待响应；返回 (allowed, decision_str)
@@ -116,13 +120,18 @@ class PermissionManager:
             # default == ASK（bash、unknown tool）→ fall through to Future
 
         # ASK 路径（来自 OUTSIDE_CWD 强制 ASK，或 default=ASK）
-        loop = asyncio.get_event_loop()
+        # ID 冲突时拒绝新调用，不能覆盖另一条尚未回复的 Future，导致串错审批或永久等待。
+        if tool_use_id in self._pending:
+            logger.error("permission: duplicate pending tool_use_id=%s", tool_use_id)
+            return False, "auto_deny"
+        loop = asyncio.get_running_loop()
         future: asyncio.Future[str] = loop.create_future()
-        self._pending[tool_use_id] = _PendingRequest(
+        request = _PendingRequest(
             future=future,
             session_id=session_id,
             tool_name=tool_name,
         )
+        self._pending[tool_use_id] = request
 
         try:
             await event_emitter(
@@ -148,12 +157,15 @@ class PermissionManager:
             return allowed, raw
         finally:
             # 正常回复、超时、服务取消或事件发送失败，都不能遗留待审批 Future。
-            self._pending.pop(tool_use_id, None)
+            if self._pending.get(tool_use_id) is request:
+                self._pending.pop(tool_use_id)
             if not future.done():
                 future.cancel()
 
     # 处理客户端返回的审批决策，resolve 对应 Future
     def respond(self, tool_use_id: str, decision: str) -> None:
+        if decision not in {"allow_once", "always_allow", "deny_once", "always_deny"}:
+            raise ValueError(f"invalid permission decision: {decision}")
         req = self._pending.pop(tool_use_id, None)
         if req is None:
             logger.warning("permission.respond: unknown tool_use_id=%s", tool_use_id)

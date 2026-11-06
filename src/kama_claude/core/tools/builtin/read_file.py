@@ -26,6 +26,7 @@ def _read_prefix(relative_path: Path) -> bytes:
 
 
 class ReadFileTool(BaseTool):
+    retry_safe = True
     params_model = ReadFileParams
     name = "read_file"
     description = (

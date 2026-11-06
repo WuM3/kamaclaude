@@ -2,12 +2,23 @@ from __future__ import annotations
 
 import json
 
+from pydantic import BaseModel, ConfigDict, Field
+
 from kama_claude.core.task.manager import TaskManager
 from kama_claude.core.task.model import TaskStatus
 from kama_claude.core.tools.base import BaseTool, ToolResult
 
 
+class TaskUpdateParams(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    task_id: int
+    status: TaskStatus | None = None
+    add_blocked_by: list[int] = Field(default_factory=list)
+    remove_blocked_by: list[int] = Field(default_factory=list)
+
+
 class TaskUpdateTool(BaseTool):
+    params_model = TaskUpdateParams
     name = "task_update"
     description = (
         "Update a task's status or dependency list. "
@@ -49,25 +60,15 @@ class TaskUpdateTool(BaseTool):
 
     # 更新任务并返回 JSON 字符串
     async def invoke(self, params: dict[str, object]) -> ToolResult:
-        # 获取任务ID，统一转换为整数
-        task_id = int(str(params["task_id"]))
-        # 获取要更新的任务状态，未提供时为 None；status 改为 in_progress
-        status: TaskStatus | None = params.get("status")  # type: ignore[assignment]
-        # 获取需要新增的依赖任务列表，未提供时使用空列表
-        raw_add: list[object] = list(params.get("add_blocked_by") or [])  # type: ignore[call-overload]
-        # 获取需要移除的依赖任务列表
-        raw_rem: list[object] = list(params.get("remove_blocked_by") or [])  # type: ignore[call-overload]
-        # 将新增依赖任务的ID统一转换为整数
-        add_blocked = [int(str(x)) for x in raw_add]
-        # 将移除依赖任务的ID统一转换为整数
-        remove_blocked = [int(str(x)) for x in raw_rem]
+        # 与 Bash 一样，任务工具也经过 Pydantic；非法状态、依赖列表会在审批前被拦住。
+        p = TaskUpdateParams.model_validate(params)
         try:
             # 调用任务管理器，更新任务状态和依赖关系
             task = self._manager.update(
-                task_id,
-                status=status,
-                add_blocked_by=add_blocked or None,
-                remove_blocked_by=remove_blocked or None,
+                p.task_id,
+                status=p.status,
+                add_blocked_by=p.add_blocked_by or None,
+                remove_blocked_by=p.remove_blocked_by or None,
             )
             # 将更新后的任务转换为字典，再序列化为JSON字符串返回
             return ToolResult(content=json.dumps(task.to_dict(), ensure_ascii=False))

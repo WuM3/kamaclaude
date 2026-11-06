@@ -14,18 +14,19 @@ class PermissionDecision(StrEnum):
 
 # 检测 bash 命令是否操作 cwd 之外路径的正则规则列表（强制触发 ASK，不可被 allow_patterns 绕过）
 OUTSIDE_CWD_HEURISTICS: list[str] = [
-    r"(^|\s)/[^\s]",              # absolute path
-    r"(^|\s)~",                   # tilde home
-    r"(^|\s)\.\.(/|$|\s)",        # parent traversal
-    r"\$\{?HOME\b",               # $HOME variable
-    r"\$\{?PWD\b",                # $PWD variable
-    r"(^|\s|;|&&|\|\|)cd(\s|$)",  # explicit cd
+    r'''(^|[\s"'=<>|;&(])[/\\]''',       # 绝对路径，包括引号内路径、紧跟重定向的路径
+    r'''(^|[\s"'=<>|;&(])[A-Za-z]:''',    # Windows 盘符路径，如 C:\\Users 或 C:/Users
+    r'''(^|[\s"'=<>|;&(])~''',            # 用户目录
+    r'''(^|[\s"'=<>|;&(/\\])\.\.(?=$|[/\\\s"'<>|;&)])''',  # ../ 和 src/../../
+    r"\$\{?(HOME|PWD|OLDPWD|USERPROFILE|HOMEDRIVE|HOMEPATH)\b",
+    r"(^|\s|;|&&|\|\|)cd(\s|$)",        # 显式切换目录
 ]
 
 _OUTSIDE_CWD_RE: list[re.Pattern[str]] = [re.compile(p) for p in OUTSIDE_CWD_HEURISTICS]
 
 
-# 判断 bash 命令是否命中 outside-cwd 启发式规则
+# 这是保守的审批提示规则，不是完整的 shell 解析器或操作系统沙箱。
+# 不能因为加了引号、用了 Windows 路径，就绕过本来必须再问用户的检查。
 def matches_outside_cwd(command: str) -> bool:
     return any(pat.search(command) for pat in _OUTSIDE_CWD_RE)
 

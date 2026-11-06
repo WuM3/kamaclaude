@@ -172,7 +172,7 @@ class PermissionDeniedEvent(SequencedEvent):
     type: Literal["permission.denied"] = "permission.denied"
     run_id: str
     tool_use_id: str
-    # "deny_once" | "always_deny" | "auto_deny"
+    # "deny_once" | "always_deny" | "auto_deny" | "timeout"（等待结束，收起审批卡片）
     decision: str
     ts: str
 

@@ -7,7 +7,7 @@ import pytest
 
 from kama_claude.core.permissions.manager import PermissionManager
 from kama_claude.core.permissions.policy import PermissionDecision, ToolPolicy
-from kama_claude.core.permissions.storage import load_policy_file
+from kama_claude.core.permissions.storage import load_policy_file, save_policy_file
 
 # ── helpers ──────────────────────────────────────────────────────────────────
 
@@ -34,6 +34,12 @@ def test_evaluate_delegates_to_policy() -> None:
     assert mgr.evaluate("read_file", {"path": "x"}) == PermissionDecision.ALLOW
     assert mgr.evaluate("bash", {"command": "echo hi"}) == PermissionDecision.ASK
     assert mgr.evaluate("write_file", {"path": "x", "content": ""}) == PermissionDecision.ASK
+
+
+# 功能：显式空策略不会意外退回内置 ALLOW，静态评估和真实审批采用同一兜底规则。
+def test_explicit_empty_policy_uses_ask_for_unconfigured_tools() -> None:
+    mgr = PermissionManager(policies={})
+    assert mgr.evaluate("read_file", {"path": "x"}) == PermissionDecision.ASK
 
 
 # ── check_and_wait: ALLOW path ───────────────────────────────────────────────
@@ -425,3 +431,63 @@ async def test_cancelled_approval_cleans_up_pending() -> None:
         await task
     assert future.cancelled()
     assert not mgr._pending
+
+
+# 功能：发送审批事件失败时也回收 Future；不会遗留一个用户永远看不到的待审批项。
+async def test_failed_event_emission_cleans_up_pending() -> None:
+    mgr = PermissionManager(timeout_s=0)
+
+    async def fail(event: dict[str, Any]) -> None:
+        raise OSError("connection closed")
+
+    with pytest.raises(OSError, match="connection closed"):
+        await mgr.check_and_wait("failed", "bash", {"command": "echo hi"}, "s1", fail)
+    assert not mgr._pending
+
+
+# 功能：相同 ID 的第二个待审批请求不能覆盖第一个，第一条仍能正常回复。
+async def test_duplicate_pending_id_does_not_replace_original() -> None:
+    mgr = PermissionManager(timeout_s=0)
+    requested = asyncio.Event()
+
+    async def emit(event: dict[str, Any]) -> None:
+        requested.set()
+
+    first = asyncio.create_task(mgr.check_and_wait(
+        "same", "bash", {"command": "echo first"}, "s1", emit,
+    ))
+    try:
+        await asyncio.wait_for(requested.wait(), 1)
+        original = mgr._pending["same"]
+        assert await mgr.check_and_wait(
+            "same", "bash", {"command": "echo second"}, "s2", emit,
+        ) == (False, "auto_deny")
+        assert mgr._pending["same"] is original
+        with pytest.raises(ValueError, match="invalid permission decision"):
+            mgr.respond("same", "typo")
+        assert mgr._pending["same"] is original
+        mgr.respond("same", "allow_once")
+        assert await asyncio.wait_for(first, 1) == (True, "allow_once")
+    finally:
+        first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+
+
+# 功能：从磁盘读回 always_allow 后，deny 仍拒绝，引号和 Windows 越界路径仍然询问。
+async def test_persistent_allow_cannot_bypass_mandatory_rules(tmp_path: Any) -> None:
+    path = tmp_path / "policy.toml"
+    save_policy_file({"bash": "allow"}, path)
+    mgr = PermissionManager({"bash": ToolPolicy(
+        default=PermissionDecision.ALLOW, allow_patterns=[".*"], deny_patterns=[r"^rm\b"],
+    )}, policy_file=path)
+    emitted: list[dict[str, Any]] = []
+
+    async def deny(event: dict[str, Any]) -> None:
+        emitted.append(event)
+        mgr.respond(event["tool_use_id"], "deny_once")
+
+    assert await mgr.check_and_wait("t1", "bash", {"command": "rm local.txt"}, "s1", deny) == (False, "auto_deny")
+    assert not emitted
+    for index, command in enumerate(['cat "../secret"', r'cat "C:\Users\secret"']):
+        assert await mgr.check_and_wait(str(index), "bash", {"command": command}, "s1", deny) == (False, "deny_once")
+    assert len(emitted) == 2

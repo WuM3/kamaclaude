@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -11,6 +12,7 @@ from textual.widgets import Static
 from kama_claude.tui.app import (
     KamaTuiApp,
     LLMStreamBlock,
+    PermissionSelect,
     ToolCallBlock,
     _param_summary,
     _preview,
@@ -372,3 +374,44 @@ def test_retry_keeps_tool_block_until_final_result() -> None:
     assert len(blocks) == 1 and block._finished and not block._is_error
     assert block._output == "success"
     assert not app._pending_tool_blocks
+
+
+# 功能：审批 RPC 尚未返回时，界面仍能处理第二张卡片的按键，两个 worker 互不取消。
+# 设计：实际运行 Textual 消息循环，把网络回复暂停，连续用 y/n 回复两张审批卡。
+async def test_slow_approval_rpc_keeps_ui_responsive(monkeypatch: pytest.MonkeyPatch) -> None:
+    app = KamaTuiApp("127.0.0.1", 9999)
+    monkeypatch.setattr(app, "_socket_loop", AsyncMock())
+    entered = [asyncio.Event(), asyncio.Event()]
+    release = asyncio.Event()
+    responses: list[dict[str, str]] = []
+
+    async def slow_response(method: str, params: dict[str, str]) -> dict[str, bool]:
+        responses.append(params)
+        entered[len(responses) - 1].set()
+        await release.wait()
+        return {"ok": True}
+
+    client = Mock()
+    client.send_command = slow_response
+    try:
+        async with app.run_test(size=(100, 45)) as pilot:
+            app._client = client
+            for tool_id in ("first", "second"):
+                app._handle_event({
+                    "type": "permission.requested", "run_id": "r", "tool_use_id": tool_id,
+                    "tool_name": "bash", "param_preview": "echo test",
+                })
+            await pilot.pause()
+            app._permission_selects["first"].focus()
+            await pilot.press("y")
+            await asyncio.wait_for(entered[0].wait(), 1)
+            app._permission_selects["second"].focus()
+            await pilot.press("n")
+            await asyncio.wait_for(entered[1].wait(), 1)
+            assert [response["decision"] for response in responses] == ["allow_once", "deny_once"]
+            assert len(app.query(PermissionSelect)) == 2
+            release.set()
+            await pilot.pause()
+            assert not app.query(PermissionSelect)
+    finally:
+        release.set()

@@ -16,6 +16,8 @@ class WriteFileParams(BaseModel):
 
 
 class WriteFileTool(BaseTool):
+    # 同一参数是覆盖同一文件；重试不会像追加笔记那样多生成一条内容。
+    retry_safe = True
     params_model = WriteFileParams
     name = "write_file"
     description = (

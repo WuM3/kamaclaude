@@ -15,6 +15,7 @@ from kama_claude.core.tools.registry import ToolRegistry
 class _FailNTimes(BaseTool):
     """Fails with runtime_error for the first n calls, then succeeds."""
     name = "fail_n"
+    retry_safe = True
     description = "Fails n times then succeeds"
     input_schema: dict[str, object] = {"type": "object", "properties": {}, "required": []}
 
@@ -32,6 +33,7 @@ class _FailNTimes(BaseTool):
 class _RateLimitedNTimes(BaseTool):
     """Raises RateLimitedError for the first n calls, then succeeds."""
     name = "rate_n"
+    retry_safe = True
     description = "Rate-limits n times then succeeds"
     input_schema: dict[str, object] = {"type": "object", "properties": {}, "required": []}
 
@@ -47,6 +49,7 @@ class _RateLimitedNTimes(BaseTool):
 
 class _AlwaysFails(BaseTool):
     name = "always_fail"
+    retry_safe = True
     description = "Always fails"
     input_schema: dict[str, object] = {"type": "object", "properties": {}, "required": []}
 
@@ -177,3 +180,17 @@ async def test_failed_event_has_valid_error_class(monkeypatch: pytest.MonkeyPatc
     for e in events:
         if e.type == "tool.call_failed":  # type: ignore[attr-defined]
             assert e.error_class in valid_classes  # type: ignore[attr-defined]
+
+
+# 功能：实际退避间隔严格为 2 秒、4 秒。
+async def test_backoff_is_two_then_four_seconds(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import AsyncMock
+
+    sleep = AsyncMock()
+    monkeypatch.setattr(inv_mod.asyncio, "sleep", sleep)
+    tool = _FailNTimes(2)
+    registry = ToolRegistry()
+    registry.register(tool)
+    result = await invoke_tool(registry, _call(tool.name), EventBus(), run_id="r")
+    assert not result.is_error
+    assert [call.args[0] for call in sleep.await_args_list] == [2.0, 4.0]

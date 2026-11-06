@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from kama_claude.core.permissions.policy import (
     PermissionDecision,
     ToolPolicy,
@@ -85,6 +87,17 @@ def test_relative_path_not_outside_cwd() -> None:
     assert not matches_outside_cwd("ls src/")
     assert not matches_outside_cwd("cat README.md")
     assert not matches_outside_cwd("python -m pytest")
+
+
+# 功能：常见的引号、Windows 路径和嵌套 ../ 仍触发强制 ASK，不能被 allow-all 绕过。
+@pytest.mark.parametrize("command", [
+    'cat "/etc/hosts"', "cat '../secret'", "cat src/../../secret", "echo x>/tmp/out",
+    r'type "C:\Users\secret.txt"', "cat C:/Users/secret.txt", r"cat ..\secret",
+    'cat "$USERPROFILE/file"', "cat --file=/etc/hosts", "cat /",
+])
+def test_outside_cwd_path_forms_cannot_bypass_ask(command: str) -> None:
+    policy = ToolPolicy(default=PermissionDecision.ALLOW, allow_patterns=[".*"])
+    assert evaluate("bash", {"command": command}, policy) == PermissionDecision.ASK
 
 
 # 功能：验证 deny_patterns 优先于 OUTSIDE_CWD（deny 在 tier 1，先检查）

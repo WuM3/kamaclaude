@@ -472,22 +472,33 @@ class KamaTuiApp(App[None]):
         if next_select is not None:
             next_select.focus()
 
-    # 在后台 Run 等待期间，通过同一条 IPC 连接提交用户的审批决定
-    async def on_permission_select_decided(self, msg: PermissionSelect.Decided) -> None:
+    # 消息处理器只启动 worker 就返回；网络响应慢时，Textual 仍能处理下一张审批卡的按键。
+    def on_permission_select_decided(self, msg: PermissionSelect.Decided) -> None:
         if msg.tool_use_id not in self._pending_permission_blocks:
             return
         if self._client is None:
             msg.widget._decided = False
             return
+        self.run_worker(
+            self._send_permission_decision(msg), exclusive=False, group="permission",
+        )
+
+    # 审批 worker 和后台 Run 共用 IPC 连接；审批回复不能取消 socket 或聊天 worker。
+    async def _send_permission_decision(self, msg: PermissionSelect.Decided) -> None:
+        client = self._client
+        if client is None:
+            msg.widget._decided = False
+            return
         try:
-            await self._client.send_command(
+            await client.send_command(
                 "permission.respond", {"tool_use_id": msg.tool_use_id, "decision": msg.decision},
             )
         except (IpcError, OSError, TimeoutError, RuntimeError) as exc:
             msg.widget._decided = False
             self._append(Static(f"[red]approval error: {escape(str(exc))}[/red]"))
             return
-        self._resolve_permission(msg.tool_use_id, msg.decision)
+        if self._permission_selects.get(msg.tool_use_id) is msg.widget:
+            self._resolve_permission(msg.tool_use_id, msg.decision)
 
     # 提交一轮聊天并立即返回消息循环，模型运行期间仍可处理键盘事件
     async def on_chat_text_area_submitted(self, event: ChatTextArea.Submitted) -> None:

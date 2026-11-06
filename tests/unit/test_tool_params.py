@@ -7,6 +7,9 @@ from kama_claude.core.tools.builtin.bash import BashParams
 from kama_claude.core.tools.builtin.list_dir import ListDirParams
 from kama_claude.core.tools.builtin.note_save import NoteSaveParams
 from kama_claude.core.tools.builtin.read_file import ReadFileParams
+from kama_claude.core.tools.builtin.task_create import TaskCreateParams
+from kama_claude.core.tools.builtin.task_get import TaskGetParams
+from kama_claude.core.tools.builtin.task_update import TaskUpdateParams
 from kama_claude.core.tools.builtin.write_file import WriteFileParams
 
 
@@ -104,3 +107,16 @@ def test_note_save_params_valid() -> None:
 def test_note_save_params_missing_content() -> None:
     with pytest.raises(ValidationError):
         NoteSaveParams.model_validate({})
+
+
+# 功能：任务工具和文件工具一样在审批前校验；依赖不是列表、状态无效、ID 无法转整数都拒绝。
+@pytest.mark.parametrize(("model", "params"), [
+    (TaskCreateParams, {"subject": 1}),
+    (TaskCreateParams, {"subject": "task", "blocked_by": "12"}),
+    (TaskGetParams, {"task_id": "not-an-id"}),
+    (TaskUpdateParams, {"task_id": 1, "status": "finished"}),
+    (TaskUpdateParams, {"task_id": 1, "add_blocked_by": ["bad"]}),
+])
+def test_task_params_reject_invalid_types(model: type, params: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        model.model_validate(params)

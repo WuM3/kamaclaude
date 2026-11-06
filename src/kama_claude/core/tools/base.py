@@ -11,7 +11,7 @@ from pydantic import BaseModel
 class ToolResult:
     content: str
     is_error: bool = False
-    # "runtime_error" | "timeout" | "schema_error" | "permission_denied"
+    # "runtime_error" | "timeout" | "schema_error" | "permission_denied" | "rate_limited"
     error_type: str | None = None
 
 
@@ -20,6 +20,9 @@ class BaseTool(ABC):
     description: str
     input_schema: dict[str, object]
     params_model: ClassVar[type[BaseModel] | None] = None
+    # 只有重复执行不会增加副作用的工具才设为 True；Bash、追加笔记、创建任务默认不重试。
+    # 错误类型表示“为什么失败”，这个声明表示“失败后能不能放心再做一次”。
+    retry_safe: ClassVar[bool] = False
 
     # 执行工具调用，返回结果或错误
     # 这里约定“每个工具都要实现 invoke”。调用时会进入实际工具类的方法：

@@ -1,10 +1,18 @@
 from __future__ import annotations
 
+from pydantic import BaseModel, ConfigDict
+
 from kama_claude.core.task.manager import TaskManager
 from kama_claude.core.tools.base import BaseTool, ToolResult
 
 
+class TaskListParams(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+
 class TaskListTool(BaseTool):
+    params_model = TaskListParams
+    retry_safe = True
     name = "task_list"
     description = (
         "List all tasks with their current status and blocking dependencies. "

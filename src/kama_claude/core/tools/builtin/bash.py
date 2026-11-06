@@ -132,15 +132,16 @@ class BashTool(BaseTool):
                     proc.communicate(), timeout=timeout
                 )
             except TimeoutError:
-                await self._stop_process(proc)
                 return ToolResult(
                     content=f"[timeout after {timeout}s]",
                     is_error=True,
                     error_type="timeout",
                 )
-            except asyncio.CancelledError:
-                await self._stop_process(proc)
-                raise
+            finally:
+                # 外层 invoke_tool 的 wait_for 超时会取消这里的协程；普通通信异常也可能发生。
+                # 只要子进程尚未结束，就必须先终止整棵进程树并回收，再把结果/取消交回调用方。
+                if proc.returncode is None:
+                    await self._stop_process(proc)
         except Exception as exc:
             return ToolResult(content=str(exc), is_error=True, error_type="runtime_error")
 
