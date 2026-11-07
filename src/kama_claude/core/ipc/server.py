@@ -40,7 +40,7 @@ def get_connection_writer() -> asyncio.StreamWriter:
     return _writer_var.get()
 
 
-_MAX_LINE_BYTES = 1 * 1024 * 1024  # 1 MB per frame
+_MAX_LINE_BYTES = 64 * 1024 * 1024  # 兼容 MCP 大结果，仍保持单帧上限
 
 
 class SocketServer:

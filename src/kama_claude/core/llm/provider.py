@@ -100,9 +100,14 @@ class AnthropicProvider:
         for attempt in range(1, _MAX_STREAM_RETRIES + 1):
             text_parts = []
             if attempt > 1:
-                await bus.publish(LlmStreamResetEvent(
-                    run_id=run_id, step=step, attempt=attempt, ts=_now(),
-                ))
+                await bus.publish(
+                    LlmStreamResetEvent(
+                        run_id=run_id,
+                        step=step,
+                        attempt=attempt,
+                        ts=_now(),
+                    )
+                )
             try:
                 async with self._client.messages.stream(**kwargs) as stream:
                     async for text in stream.text_stream:
@@ -114,13 +119,21 @@ class AnthropicProvider:
                 if attempt == _MAX_STREAM_RETRIES:
                     log.error(
                         "stream failed after %d attempts run_id=%s step=%d: %s",
-                        _MAX_STREAM_RETRIES, run_id, step, exc,
+                        _MAX_STREAM_RETRIES,
+                        run_id,
+                        step,
+                        exc,
                     )
                     raise
                 delay = _RETRY_BACKOFF_S[attempt - 1]
                 log.warning(
                     "stream dropped (attempt %d/%d) run_id=%s step=%d: %s — retrying in %.0fs",
-                    attempt, _MAX_STREAM_RETRIES, run_id, step, exc, delay,
+                    attempt,
+                    _MAX_STREAM_RETRIES,
+                    run_id,
+                    step,
+                    exc,
+                    delay,
                 )
                 await asyncio.sleep(delay)
 
@@ -144,16 +157,23 @@ class AnthropicProvider:
         )
 
         tool_calls: list[ToolCallBlock] = []
+        thinking_blocks: list[dict[str, object]] = []
         for block in final_message.content:
             if block.type == "tool_use":
                 tool_calls.append(
                     ToolCallBlock(id=block.id, name=block.name, input=dict(block.input))
+                )
+            elif block.type == "thinking":
+                # thinking blocks must be passed back verbatim in subsequent requests
+                thinking_blocks.append(
+                    {"type": "thinking", "thinking": block.thinking, "signature": block.signature}
                 )
 
         return LlmResponse(
             stop_reason=final_message.stop_reason or "end_turn",
             tool_calls=tool_calls,
             text="".join(text_parts),
+            thinking_blocks=thinking_blocks,
             usage=UsageStats(
                 input_tokens=usage.input_tokens,
                 output_tokens=usage.output_tokens,

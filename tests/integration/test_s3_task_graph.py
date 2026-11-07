@@ -30,7 +30,7 @@ class PlannedProvider:
     ) -> LlmResponse:
         assert {schema["name"] for schema in tool_schemas} == {
             "read_file", "bash", "write_file", "list_dir",
-            "task_create", "task_update", "task_list", "task_get",
+            "task_create", "task_update", "task_list", "task_get", "spawn_agent", "agent_result",
         }
         assert step == self.index + 1
         if self.index:

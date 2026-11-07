@@ -426,7 +426,9 @@ async def test_session_messages_persist_before_next_model_request(tmp_path: Path
 
 
 @pytest.mark.parametrize("mode", [None, "one_shot"])
-async def test_one_shot_and_plain_run_keep_original_eight_tools(tmp_path: Path, mode: str | None) -> None:
+# 功能：验证单次运行包含 S7 子 Agent 工具，但不会暴露聊天会话的笔记工具。
+# 设计：在提供者边界检查真实 Runner 的工具集合，覆盖无会话和 one_shot 两种入口。
+async def test_one_shot_and_plain_run_include_subagent_tools(tmp_path: Path, mode: str | None) -> None:
     from kama_claude.core.session.model import Session
     from kama_claude.core.session.store import SessionStore
 
@@ -437,7 +439,7 @@ async def test_one_shot_and_plain_run_keep_original_eight_tools(tmp_path: Path, 
         ) -> LlmResponse:
             assert {schema["name"] for schema in tool_schemas} == {
                 "read_file", "list_dir", "write_file", "bash", "task_create", "task_update",
-                "task_list", "task_get",
+                "task_list", "task_get", "spawn_agent", "agent_result",
             }
             return LlmResponse(stop_reason="end_turn", text="done")
 

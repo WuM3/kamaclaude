@@ -229,7 +229,7 @@ async def test_agent_run_creates_and_closes_one_shot_session(
             bus: EventBus, run_id: str, *, step: int = 0, system: str | None = None,
         ) -> LlmResponse:
             assert messages == [{"role": "user", "content": "单次目标"}]
-            assert len(tool_schemas) == 8
+            assert len(tool_schemas) == 10
             return LlmResponse(stop_reason="end_turn", text="完成")
 
     core._bus.subscribe(on_event)

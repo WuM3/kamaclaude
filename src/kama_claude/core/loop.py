@@ -92,7 +92,7 @@ class AgentLoop:
                 # 先保存模型发出的工具请求，后面的工具结果才能与请求对应。
 
                 # 把请求放进上下文
-                blocks: list[dict[str, object]] = []
+                blocks: list[dict[str, object]] = list(response.thinking_blocks)
                 if response.text:
                     blocks.append({"type": "text", "text": response.text})
                 for tc in response.tool_calls:

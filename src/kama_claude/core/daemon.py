@@ -40,6 +40,7 @@ from kama_claude.core.ipc.protocol import HandlerError
 from kama_claude.core.ipc.replay import EventReplay
 from kama_claude.core.ipc.server import SocketServer, get_connection_writer
 from kama_claude.core.logging_setup import setup_logging
+from kama_claude.core.mcp.server import McpServerManager
 from kama_claude.core.permissions.manager import PermissionManager
 from kama_claude.core.runs import events_file, new_run_id
 from kama_claude.core.session import SessionManager, SessionStore
@@ -70,6 +71,7 @@ class CoreApp:
             os.environ.get("KAMA_SESSIONS_DIR", "~/.kama/sessions")
         ).expanduser()
         self._permission_manager: PermissionManager | None = None
+        self._mcp_manager: McpServerManager | None = None
 
     # 为每轮消息创建 Runner，继续使用同一个总线和 Trace
     def _new_runner(self) -> AgentRunner:
@@ -79,6 +81,7 @@ class CoreApp:
         return AgentRunner(
             self._config, bus=self._bus, trace=self._trace,
             permission_manager=self._permission_manager,
+            mcp_manager=self._mcp_manager,
         )
 
     # 延迟创建会话管理器，兼容直接装配 Core 的现有测试和运行入口
@@ -308,6 +311,9 @@ class CoreApp:
 
         try:
             addr = await server.start()
+            self._mcp_manager = McpServerManager()
+            if self._config.mcp.servers:
+                await self._mcp_manager.start_all(self._config.mcp.servers)
             logger.info("kama-core %s listening addr=%s", kama_claude.__version__, addr)
             logger.info("config: %s", self._config)
 
@@ -330,6 +336,8 @@ class CoreApp:
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
+                if self._mcp_manager is not None:
+                    await self._mcp_manager.stop_all()
                 await asyncio.gather(*self._maintenance_tasks, return_exceptions=True)
                 try:
                     await self._broadcaster.flush()

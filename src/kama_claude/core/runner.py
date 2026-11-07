@@ -17,11 +17,14 @@ from kama_claude.core.events.writer import EventWriter
 from kama_claude.core.llm.base import LLMProvider
 from kama_claude.core.llm.provider import AnthropicProvider
 from kama_claude.core.loop import AgentLoop
+from kama_claude.core.mcp.server import McpServerManager
 from kama_claude.core.memory.loader import load_context_file
 from kama_claude.core.permissions.manager import PermissionManager
 from kama_claude.core.runs import RUNS_DIR, new_run_id
 from kama_claude.core.session.model import Session
 from kama_claude.core.session.store import SessionStore
+from kama_claude.core.subagent.registry import BackgroundTaskRegistry
+from kama_claude.core.subagent.tool import AgentResultTool, SpawnAgentTool
 from kama_claude.core.task.manager import TaskManager
 from kama_claude.core.tools.builtin import (
     BashTool,
@@ -64,6 +67,7 @@ class AgentRunner:
         runs_dir: Path | None = None,
         trace: TraceWriter | None = None,
         permission_manager: PermissionManager | None = None,
+        mcp_manager: McpServerManager | None = None,
     ) -> None:
         self._config = config
         self._bus = bus
@@ -72,46 +76,105 @@ class AgentRunner:
         self._runs_dir = runs_dir or RUNS_DIR
         self._trace = trace
         self._permission_manager = permission_manager
+        self._mcp_manager = mcp_manager
+        self._task_registry = BackgroundTaskRegistry()
 
     # 注册八种内置工具；同一次运行的任务工具共享 TaskManager
     def _build_registry(
-        self, task_manager: TaskManager, *, session: Session | None = None,
-        store: SessionStore | None = None, run_id: str | None = None,
+        self,
+        task_manager: TaskManager,
+        *,
+        session: Session | None = None,
+        store: SessionStore | None = None,
+        run_id: str | None = None,
+        provider: LLMProvider | None = None,
+        bus: EventBus | None = None,
+        child_runs_dir: Path | None = None,
+        session_id: str = "",
+        tool_whitelist: list[str] | None = None,
     ) -> ToolRegistry:
-        # 这里发生在 Loop 开始之前：先创建工具对象，再登记“工具名 -> 对象”。
-        # task_manager 来自下面 run() 创建的本次运行目录，四个任务工具共享它。
+        allowed: set[str] | None = set(tool_whitelist) if tool_whitelist else None
+
+        def _ok(name: str) -> bool:
+            return allowed is None or name in allowed
+
         registry = ToolRegistry()
-        registry.register(ReadFileTool())
-        registry.register(BashTool())
-        registry.register(WriteFileTool())
-        registry.register(ListDirTool())
-        # TaskCreateTool(task_manager) 会执行它的 __init__，把管理器存入 self._manager。
-        # register 只保存这个工具对象；此时还没有执行它的 invoke()、没有创建任务卡。
-        registry.register(TaskCreateTool(task_manager))
-        registry.register(TaskUpdateTool(task_manager))
-        registry.register(TaskListTool(task_manager))
-        registry.register(TaskGetTool(task_manager))
-        # kama run 也有 Session，但 mode 是 one_shot；只有可继续聊天的会话提供笔记工具。
+        for t in [ReadFileTool(), BashTool(), WriteFileTool(), ListDirTool()]:
+            if _ok(t.name):
+                registry.register(t)
+        for t in [
+            TaskCreateTool(task_manager),
+            TaskUpdateTool(task_manager),
+            TaskListTool(task_manager),
+            TaskGetTool(task_manager),
+        ]:
+            if _ok(t.name):
+                registry.register(t)
         if (
-            session is not None and session.mode == "chat"
-            and store is not None and run_id is not None
+            session is not None
+            and session.mode == "chat"
+            and store is not None
+            and run_id is not None
         ):
-            registry.register(NoteSaveTool(store, session.id, run_id))
+            note_tool = NoteSaveTool(store, session.id, run_id)
+            if _ok(note_tool.name):
+                registry.register(note_tool)
+        if provider is not None and bus is not None and run_id is not None:
+            runs_dir = child_runs_dir or self._runs_dir
+            if _ok("spawn_agent"):
+                registry.register(
+                    SpawnAgentTool(
+                        provider=provider,
+                        parent_bus=bus,
+                        parent_run_id=run_id,
+                        permission_manager=self._permission_manager,
+                        max_steps=self._config.agent.max_steps,
+                        task_registry=self._task_registry,
+                        runs_dir=runs_dir,
+                        session_id=session_id,
+                        depth=0,
+                    )
+                )
+            if _ok("agent_result"):
+                registry.register(AgentResultTool(self._task_registry))
+        if self._mcp_manager is not None:
+            for mcp_tool in self._mcp_manager.get_tools():
+                if _ok(mcp_tool.name):
+                    registry.register(mcp_tool)
         return registry
 
     # 返回 S3 的最终文字摘要，同时保留 run 返回完整上下文的既有接口
     async def run_and_capture(
-        self, goal: str, *, run_id: str | None = None,
-        session: Session | None = None, store: SessionStore | None = None,
+        self,
+        goal: str,
+        *,
+        run_id: str | None = None,
+        session: Session | None = None,
+        store: SessionStore | None = None,
+        system_prompt_override: str | None = None,
+        tool_whitelist: list[str] | None = None,
     ) -> RunOutcome:
         # 本方法负责把完整上下文整理成运行结果；读历史、准备工具都在下面的 run() 中。
-        context = await self.run(goal, run_id=run_id, session=session, store=store)
+        context = await self.run(
+            goal,
+            run_id=run_id,
+            session=session,
+            store=store,
+            system_prompt_override=system_prompt_override,
+            tool_whitelist=tool_whitelist,
+        )
         return RunOutcome(status=context.status, result=context.result, reason=context.reason)
 
     # 执行一次 Agent 任务，复用可选的事件总线和运行编号，并保证结束事件落盘
     async def run(
-        self, goal: str, *, run_id: str | None = None,
-        session: Session | None = None, store: SessionStore | None = None,
+        self,
+        goal: str,
+        *,
+        run_id: str | None = None,
+        session: Session | None = None,
+        store: SessionStore | None = None,
+        system_prompt_override: str | None = None,
+        tool_whitelist: list[str] | None = None,
     ) -> ExecutionContext:
         if (session is None) != (store is None):
             raise ValueError("session and store must be supplied together")
@@ -121,7 +184,8 @@ class AgentRunner:
             # Manager 已先写入本轮 user 消息，所以 history 含“旧记录 + 当前这条问题”。
             # 这里不要再把 goal 追加一次。notes 是本轮开始时的快照，下一轮才重新读文件。
             history = store.read_messages(
-                session.id, limit=self._config.compaction.tool_result_limit,
+                session.id,
+                limit=self._config.compaction.tool_result_limit,
                 keep=self._config.compaction.tool_result_keep,
                 truncate=False,
             )
@@ -141,16 +205,18 @@ class AgentRunner:
             max_steps=self._config.agent.max_steps,
             prefill_messages=history,
             session_notes=notes,
-            global_context=load_context_file(Path(
-                os.environ.get("KAMA_GLOBAL_CONTEXT_FILE", "~/.kama/context.md")
-            ).expanduser()),
+            system_prompt_override=system_prompt_override,
+            global_context=load_context_file(
+                Path(os.environ.get("KAMA_GLOBAL_CONTEXT_FILE", "~/.kama/context.md")).expanduser()
+            ),
             project_context=load_context_file(Path(".kama/context.md")),
         )
         on_messages = (
             # partial 先填好会话 ID 和 Run ID，返回一个待调用的函数，此刻还没写入消息。
             # Loop 之后调用 on_messages(new_messages)，才会进入同一个 Store 的 append_messages。
             partial(store.append_messages, session.id, run_id=run_id)
-            if session is not None and store is not None else None
+            if session is not None and store is not None
+            else None
         )
 
         async with EventWriter(run_path / "events.jsonl", run_id=run_id) as writer:
@@ -174,15 +240,29 @@ class AgentRunner:
                 registry = self._build_registry(
                     # 任务卡仍按 Run 保存，每轮新建管理器；跨轮共享的是消息和 notes。
                     TaskManager(run_path / ".tasks"),
-                    session=session, store=store, run_id=run_id,
+                    session=session,
+                    store=store,
+                    run_id=run_id,
+                    provider=provider,
+                    bus=bus,
+                    child_runs_dir=store.runs_dir(session.id)
+                    if session is not None and store is not None
+                    else self._runs_dir,
+                    session_id=session.id if session is not None else "",
+                    tool_whitelist=tool_whitelist,
                 )
                 loop = AgentLoop(
-                    provider, registry, bus, on_messages=on_messages,
+                    provider,
+                    registry,
+                    bus,
+                    on_messages=on_messages,
                     permission_manager=self._permission_manager,
                     session_id=session.id if session is not None else "",
                     compactor=Compactor(
-                        bus, store.session_dir(session.id)
-                        if session is not None and store is not None else run_path,
+                        bus,
+                        store.session_dir(session.id)
+                        if session is not None and store is not None
+                        else run_path,
                         session.id if session is not None else "",
                         tool_result_limit=self._config.compaction.tool_result_limit,
                         tool_result_keep=self._config.compaction.tool_result_keep,

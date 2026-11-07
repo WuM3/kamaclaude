@@ -13,12 +13,14 @@ from kama_claude.core.bus.events import (
     SessionMessageReceivedEvent,
     SessionResumedEvent,
     SessionWaitingForInputEvent,
+    SkillInvokedEvent,
 )
 from kama_claude.core.config import CompactionConfig
 from kama_claude.core.events.bus import EventBus
 from kama_claude.core.runs import new_run_id
 from kama_claude.core.session.model import Session, SessionMode, SessionStatus
 from kama_claude.core.session.store import SessionStore
+from kama_claude.core.skills.loader import SkillLoader
 
 if TYPE_CHECKING:
     from kama_claude.core.bus.commands import SessionCompactResult
@@ -54,6 +56,7 @@ class SessionManager:
         self._provider_factory = provider_factory
         self._compaction_config = compaction_config or CompactionConfig()
         # 两张表都只存在于当前 Core 的内存；S4 启动时不会从 meta.json 重建旧会话。
+        self._skill_loader = SkillLoader()
         self._sessions: dict[str, Session] = {}
         self._locks: dict[str, asyncio.Lock] = {}
 
@@ -113,9 +116,32 @@ class SessionManager:
                 )
                 # _runner_factory 保存的是 CoreApp._new_runner；此处加括号才创建本轮 Runner。
                 # store 仍是 Manager 持有的那个对象，Runner 和 note_save 将读写同一会话目录。
+                # Skill 解析：检测 "/" 前缀，展开为系统提示覆盖和工具白名单
+                goal = content
+                system_prompt_override: str | None = None
+                tool_whitelist: list[str] | None = None
+                if content.startswith("/"):
+                    parts = content[1:].split(None, 1)
+                    skill_name = parts[0] if parts else ""
+                    arguments = parts[1] if len(parts) > 1 else ""
+                    skill = self._skill_loader.resolve(skill_name)
+                    if skill is not None:
+                        goal = self._skill_loader.render_prompt(skill, arguments)
+                        system_prompt_override = goal
+                        tool_whitelist = skill.allowed_tools or None
+                        await self._bus.publish(
+                            SkillInvokedEvent(
+                                skill_name=skill_name,
+                                arguments=arguments,
+                                run_id=run_id,
+                                ts=_now(),
+                            )
+                        )
+
                 runner = self._runner_factory()
                 await runner.run_and_capture(
-                    content, run_id=run_id, session=session, store=self._store,
+                    goal, run_id=run_id, session=session, store=self._store,
+                    system_prompt_override=system_prompt_override, tool_whitelist=tool_whitelist,
                 )
             finally:
                 # 成功、失败、取消都会到这里。恢复可输入，只表示能开始下一轮，

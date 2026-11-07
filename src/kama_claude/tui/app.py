@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from typing import Any
 
 from rich.markdown import Markdown
@@ -19,6 +20,7 @@ from textual.widgets import Label, Static, TextArea
 from kama_claude.core.config import KamaConfig
 from kama_claude.core.ipc.client import IpcError, SocketClient
 from kama_claude.core.session.manager import SESSION_BUSY, SESSION_NOT_FOUND
+from kama_claude.core.skills.loader import SkillLoader
 
 log = logging.getLogger(__name__)
 
@@ -36,8 +38,11 @@ def _params_str(params: dict[str, Any]) -> str:
 # 从工具参数中提取适合悬浮提示的关键字段
 def _param_summary(tool_name: str, params: dict[str, Any], max_len: int = 72) -> str:
     keys_by_tool = {
-        "read_file": ("path",), "write_file": ("path",),
-        "list_dir": ("path", "max_depth"), "bash": ("command",), "note_save": ("content",),
+        "read_file": ("path",),
+        "write_file": ("path",),
+        "list_dir": ("path", "max_depth"),
+        "bash": ("command",),
+        "note_save": ("content",),
     }
     parts = [f"{key}={params[key]!r}" for key in keys_by_tool.get(tool_name, ()) if key in params]
     if not parts:
@@ -46,7 +51,6 @@ def _param_summary(tool_name: str, params: dict[str, Any], max_len: int = 72) ->
 
 
 class LLMStreamBlock(Static):
-
     DEFAULT_CSS = "LLMStreamBlock { padding: 0 2; color: $text; }"
 
     # 初始化为空文本块
@@ -83,7 +87,6 @@ class LLMStreamBlock(Static):
 
 
 class ToolCallBlock(Widget):
-
     DEFAULT_CSS = """
     ToolCallBlock { height: auto; padding: 0 0; }
     ToolCallBlock > .detail { display: none; padding: 0 4; color: $text-muted; }
@@ -158,7 +161,6 @@ class ToolCallBlock(Widget):
 
 
 class PermissionSelect(Static):
-
     can_focus = True
 
     DEFAULT_CSS = """
@@ -170,16 +172,20 @@ class PermissionSelect(Static):
     """
 
     _CHOICES: tuple[tuple[str, str, str], ...] = (
-        ("allow_once",   "Allow once",   "y / 1"),
+        ("allow_once", "Allow once", "y / 1"),
         ("always_allow", "Always allow", "a / 2"),
-        ("deny_once",    "Deny",         "n / 3"),
-        ("always_deny",  "Always deny",  "d / 4"),
+        ("deny_once", "Deny", "n / 3"),
+        ("always_deny", "Always deny", "d / 4"),
     )
     _KEY_MAP: dict[str, str] = {
-        "y": "allow_once",  "1": "allow_once",
-        "a": "always_allow","2": "always_allow",
-        "n": "deny_once",   "3": "deny_once",
-        "d": "always_deny", "4": "always_deny",
+        "y": "allow_once",
+        "1": "allow_once",
+        "a": "always_allow",
+        "2": "always_allow",
+        "n": "deny_once",
+        "3": "deny_once",
+        "d": "always_deny",
+        "4": "always_deny",
     }
 
     # 用户作出权限决策时发布，携带工具 ID 和决策字符串
@@ -222,7 +228,8 @@ class PermissionSelect(Static):
     def on_focus(self, event: events.Focus) -> None:
         log.debug(
             "PermissionSelect.on_focus  has_focus=%s  app.focused=%r",
-            self.has_focus, self.app.focused,
+            self.has_focus,
+            self.app.focused,
         )
 
     # 焦点离开时记录，用于追踪是否被其他控件抢走焦点
@@ -270,13 +277,12 @@ class PermissionSelect(Static):
 
 
 class PermissionBlock(Static):
-
     _LABEL_MAP: dict[str, str] = {
-        "allow_once":   "allowed (once)",
+        "allow_once": "allowed (once)",
         "always_allow": "always allowed",
-        "deny_once":    "denied",
-        "always_deny":  "always denied",
-        "timeout":      "⏱ timed out",
+        "deny_once": "denied",
+        "always_deny": "always denied",
+        "timeout": "⏱ timed out",
     }
     LABEL_MAP = _LABEL_MAP
 
@@ -317,6 +323,84 @@ class PermissionBlock(Static):
         self.post_message(self.Resolved(self, decision))
 
 
+class SlashCompleteWidget(Static):
+    """斜杠命令自动补全弹出框：输入 / 时显示可用 skill 列表并支持键盘筛选与选择。"""
+
+    can_focus = False
+
+    DEFAULT_CSS = """
+    SlashCompleteWidget {
+        height: auto;
+        padding: 0 1;
+        margin: 0 2;
+        background: $surface;
+        border: round $surface-lighten-2;
+    }
+    """
+
+    # 用户选中某条命令时发布
+    class Selected(Message):
+        # 初始化，携带被选中的 skill 名称
+        def __init__(self, skill_name: str) -> None:
+            self.skill_name = skill_name
+            super().__init__()
+
+    # 初始化，接收全量 (name, description) 列表
+    def __init__(self, items: list[tuple[str, str]]) -> None:
+        super().__init__("")
+        self._all_items = items
+        self._filtered: list[tuple[str, str]] = list(items)
+        self._cursor = 0
+
+    # 根据查询字符串筛选列表，重置光标并重新渲染
+    def set_query(self, query: str) -> None:
+        q = query.lower()
+        self._filtered = [(n, d) for n, d in self._all_items if not q or q in n.lower()]
+        self._cursor = min(self._cursor, max(0, len(self._filtered) - 1))
+        if self.is_attached:
+            self._redraw()
+
+    # 向上移动光标并重新渲染
+    def move_up(self) -> None:
+        if self._filtered:
+            self._cursor = (self._cursor - 1) % len(self._filtered)
+            self._redraw()
+
+    # 向下移动光标并重新渲染
+    def move_down(self) -> None:
+        if self._filtered:
+            self._cursor = (self._cursor + 1) % len(self._filtered)
+            self._redraw()
+
+    # 选中当前光标项并发布 Selected 消息
+    def select_current(self) -> None:
+        if self._filtered:
+            self.post_message(self.Selected(self._filtered[self._cursor][0]))
+
+    # 返回当前是否有可选项
+    def has_selection(self) -> bool:
+        return len(self._filtered) > 0
+
+    # 挂载后绘制当前候选命令
+    def on_mount(self) -> None:
+        self._redraw()
+
+    # 渲染筛选后的命令列表，高亮当前光标项
+    def _redraw(self) -> None:
+        if not self._filtered:
+            self.update("[dim]  no matching commands[/dim]")
+            return
+        lines: list[str] = []
+        for i, (name, desc) in enumerate(self._filtered):
+            desc_part = f"  [dim]{escape(desc)}[/dim]" if desc else ""
+            if i == self._cursor:
+                lines.append(f"  [bold cyan]❯ /{escape(name)}[/bold cyan]{desc_part}")
+            else:
+                lines.append(f"    [cyan]/{escape(name)}[/cyan]{desc_part}")
+        lines.append("[dim]  ↑↓ navigate   tab/enter select   esc dismiss[/dim]")
+        self.update("\n".join(lines))
+
+
 class ChatTextArea(TextArea):
     DEFAULT_CSS = """
     ChatTextArea {
@@ -334,26 +418,86 @@ class ChatTextArea(TextArea):
             self.value = area.text
             super().__init__()
 
+    class SlashChanged(Message):
+        # 保存新的命令筛选前缀或收起通知
+        def __init__(self, query: str | None) -> None:
+            self.query = query
+            super().__init__()
+
+    # 文本变化时显示或收起本地 Skill 候选
+    def on_text_area_changed(self, event: TextArea.Changed) -> None:
+        text = self.text
+        if text.startswith("/") and not any(c.isspace() for c in text):
+            self.post_message(ChatTextArea.SlashChanged(query=text[1:]))
+        else:
+            self.post_message(ChatTextArea.SlashChanged(query=None))
+
     # Enter 提交，Shift/Alt+Enter 或 Ctrl+J 换行，其他按键沿用 TextArea 行为
     async def _on_key(self, event: events.Key) -> None:
-        if event.key == "enter":
+        key = event.key
+
+        popup: SlashCompleteWidget | None = None
+        try:
+            popup = self.app.query_one(SlashCompleteWidget)
+        except NoMatches:
+            popup = None
+
+        if key == "enter":
             event.stop()
             event.prevent_default()
+            if (
+                popup is not None
+                and popup.has_selection()
+                and self.text[1:] not in {name for name, _ in popup._filtered}
+            ):
+                popup.select_current()
+                return
             if self.text.strip() and not self.read_only and not self.disabled:
                 self.post_message(self.Submitted(self))
             return
-        if event.key in ("alt+enter", "shift+enter", "ctrl+j", "super+enter"):
+        if key in ("alt+enter", "shift+enter", "ctrl+j", "super+enter"):
             event.stop()
             event.prevent_default()
             if not self.read_only and not self.disabled:
                 self.insert("\n")
             return
+        if popup is not None:
+            if key == "up":
+                event.stop()
+                event.prevent_default()
+                popup.move_up()
+                return
+            elif key == "down":
+                event.stop()
+                event.prevent_default()
+                popup.move_down()
+                return
+            elif key == "tab":
+                event.stop()
+                event.prevent_default()
+                popup.select_current()
+                return
+            elif key == "escape":
+                event.stop()
+                event.prevent_default()
+                self.post_message(ChatTextArea.SlashChanged(query=None))
+                return
         await super()._on_key(event)
 
 
 class KamaTuiApp(App[None]):
-
     TITLE = "KamaClaude"
+    _BANNER = "\n".join(
+        (
+            "██╗  ██╗ █████╗ ███╗   ███╗ █████╗  ██████╗██╗      █████╗ ██╗   ██╗██████╗ ███████╗",
+            "██║ ██╔╝██╔══██╗████╗ ████║██╔══██╗██╔════╝██║     ██╔══██╗██║   ██║██╔══██╗██╔════╝",
+            "█████╔╝ ███████║██╔████╔██║███████║██║     ██║     ███████║██║   ██║██║  ██║█████╗  ",
+            "██╔═██╗ ██╔══██║██║╚██╔╝██║██╔══██║██║     ██║     ██╔══██║██║   ██║██║  ██║██╔══╝  ",
+            "██║  ██╗██║  ██║██║ ╚═╝ ██║██║  ██║╚██████╗███████╗██║  ██║╚██████╔╝██████╔╝███████╗",
+            "╚═╝  ╚═╝╚═╝  ╚═╝╚═╝     ╚═╝╚═╝  ╚═╝ ╚═════╝╚══════╝╚═╝  ╚═╝ ╚═════╝ ╚═════╝ ╚══════╝",
+            "  输入消息开始对话  ·  键入 / 触发 skill  ·  Ctrl+Q 退出",
+        )
+    )
     BINDINGS = [
         Binding("ctrl+q", "quit", "quit"),
     ]
@@ -398,6 +542,9 @@ class KamaTuiApp(App[None]):
         self._session_closed = False
         self._active_run_id: str | None = None
         self._busy = False
+        self._slash_items: list[tuple[str, str]] = []
+        self._subagent_run_ids: dict[str, str] = {}
+        self._subagent_start_times: dict[str, float] = {}
         self._last_context_pct = 0.0
         self._compacting = False
         self._compact_task: asyncio.Task[None] | None = None
@@ -411,10 +558,54 @@ class KamaTuiApp(App[None]):
 
     # 挂载界面后启动后台连接任务
     def on_mount(self) -> None:
+        self._slash_items = self._build_slash_items()
+        self._append(Static(self._BANNER, id="banner"))
         self.run_worker(self._socket_loop(), exclusive=True, name="socket")
         prompt = self._prompt()
         if prompt is not None:
             prompt.border_title = "connecting..."
+
+    # 维护本地斜杠命令候选与输入选择
+    def _build_slash_items(self) -> list[tuple[str, str]]:
+        items: list[tuple[str, str]] = [("compact", "compress context window")]
+        try:
+            loader = SkillLoader()
+            for skill in loader.list_all_skills():
+                desc = skill.description.splitlines()[0] if skill.description else ""
+                if len(desc) > 60:
+                    desc = desc[:57] + "..."
+                items.append((skill.name, desc))
+        except Exception:
+            pass
+        return items
+
+    # 维护本地斜杠命令候选与输入选择
+    def on_chat_text_area_slash_changed(self, event: ChatTextArea.SlashChanged) -> None:
+        query = event.query
+        if query is None:
+            try:
+                self.query_one(SlashCompleteWidget).remove()
+            except NoMatches:
+                pass
+            return
+        try:
+            popup = self.query_one(SlashCompleteWidget)
+            popup.set_query(query)
+        except NoMatches:
+            popup = SlashCompleteWidget(self._slash_items)
+            self.mount(popup, before="#prompt")
+            popup.set_query(query)
+
+    # 维护本地斜杠命令候选与输入选择
+    def on_slash_complete_widget_selected(self, event: SlashCompleteWidget.Selected) -> None:
+        prompt = self._prompt()
+        if prompt is not None:
+            prompt.text = f"/{event.skill_name} "
+            prompt.move_cursor(prompt.document.end)
+        try:
+            self.query_one(SlashCompleteWidget).remove()
+        except NoMatches:
+            pass
 
     # 安全获取多行输入框，未挂载的组件测试可以跳过界面操作
     def _prompt(self) -> ChatTextArea | None:
@@ -439,23 +630,38 @@ class KamaTuiApp(App[None]):
         prompt = self._prompt()
         if prompt is not None and prompt.is_attached:
             prompt.disabled = (
-                self._client is None or self._busy or self._session_closed or self._compacting
+                self._client is None
+                or self._busy
+                or self._session_closed
+                or self._compacting
                 or bool(self._pending_permission_blocks)
             )
             prompt.read_only = prompt.disabled
             prompt.border_title = (
-                "session closed" if self._session_closed
-                else "disconnected, retrying..." if self._client is None
-                else "permission required" if self._pending_permission_blocks
-                else "compacting context..." if self._compacting
-                else "agent is working..." if self._busy
+                "session closed"
+                if self._session_closed
+                else "disconnected, retrying..."
+                if self._client is None
+                else "permission required"
+                if self._pending_permission_blocks
+                else "compacting context..."
+                if self._compacting
+                else "agent is working..."
+                if self._busy
                 else "输入消息 — Enter 发送，Shift/Alt+Enter 换行，Ctrl+Q 退出"
             )
             if not prompt.disabled:
                 prompt.focus()
         self._update_header(
-            "closed" if self._session_closed else "disconnected" if self._client is None
-            else "compacting" if self._compacting else "running" if self._busy else "ready"
+            "closed"
+            if self._session_closed
+            else "disconnected"
+            if self._client is None
+            else "compacting"
+            if self._compacting
+            else "running"
+            if self._busy
+            else "ready"
         )
 
     # 审批控件失去焦点时仍支持快捷键，其他按键继续交给原界面处理
@@ -490,7 +696,9 @@ class KamaTuiApp(App[None]):
             msg.widget._decided = False
             return
         self.run_worker(
-            self._send_permission_decision(msg), exclusive=False, group="permission",
+            self._send_permission_decision(msg),
+            exclusive=False,
+            group="permission",
         )
 
     # 审批 worker 和后台 Run 共用 IPC 连接；审批回复不能取消 socket 或聊天 worker。
@@ -501,7 +709,8 @@ class KamaTuiApp(App[None]):
             return
         try:
             await client.send_command(
-                "permission.respond", {"tool_use_id": msg.tool_use_id, "decision": msg.decision},
+                "permission.respond",
+                {"tool_use_id": msg.tool_use_id, "decision": msg.decision},
             )
         except (IpcError, OSError, TimeoutError, RuntimeError) as exc:
             msg.widget._decided = False
@@ -524,7 +733,6 @@ class KamaTuiApp(App[None]):
             color = "dim"
         return f"[{color}]{label} {bar}[/{color}]"
 
-
     # 手动压缩当前会话并显示结果
     async def _do_compact(self, client: SocketClient, session_id: str) -> None:
         self._append(Static("[dim]⚡ compacting context...[/dim]", classes="log-line"))
@@ -536,17 +744,18 @@ class KamaTuiApp(App[None]):
             summary_tokens = result.get("summary_tokens", 0)
             saved_tokens = result.get("saved_tokens", 0)
             self._last_context_pct = 0.0
-            self._append(Static(
-                f"[bold cyan]⚡ Context compacted[/bold cyan]"
-                f"  [dim]summary={summary_tokens} tokens  saved≈{saved_tokens} tokens[/dim]",
-                classes="log-line",
-            ))
+            self._append(
+                Static(
+                    f"[bold cyan]⚡ Context compacted[/bold cyan]"
+                    f"  [dim]summary={summary_tokens} tokens  saved≈{saved_tokens} tokens[/dim]",
+                    classes="log-line",
+                )
+            )
         except (IpcError, RuntimeError, OSError, TimeoutError) as e:
             self._append(Static(f"[red]compact error: {escape(str(e))}[/red]", classes="log-line"))
         finally:
             self._compacting = False
             self._refresh_prompt()
-
 
     # 提交一轮聊天并立即返回消息循环，模型运行期间仍可处理键盘事件
     async def on_chat_text_area_submitted(self, event: ChatTextArea.Submitted) -> None:
@@ -555,8 +764,11 @@ class KamaTuiApp(App[None]):
             return
         if content == "/compact":
             if (
-                self._client is not None and self._session_id is not None
-                and not self._busy and not self._session_closed and not self._compacting
+                self._client is not None
+                and self._session_id is not None
+                and not self._busy
+                and not self._session_closed
+                and not self._compacting
                 and not self._pending_permission_blocks
             ):
                 event.text_area.text = ""
@@ -567,8 +779,12 @@ class KamaTuiApp(App[None]):
                 )
             return
         if (
-            self._client is None or self._session_id is None or self._busy or self._session_closed
-            or self._pending_permission_blocks or self._compacting
+            self._client is None
+            or self._session_id is None
+            or self._busy
+            or self._session_closed
+            or self._pending_permission_blocks
+            or self._compacting
         ):
             self._append(Static("[yellow]agent busy or disconnected[/yellow]", classes="log-line"))
             return
@@ -590,7 +806,8 @@ class KamaTuiApp(App[None]):
         try:
             # RPC 会等整轮 Run 结束；同一条连接上的 run_event_loop 仍接收 event.push 进度。
             await client.send_command(
-                "session.send_message", {"session_id": session_id, "content": content},
+                "session.send_message",
+                {"session_id": session_id, "content": content},
             )
         except (IpcError, OSError, TimeoutError, RuntimeError) as exc:
             if asyncio.current_task() is self._send_task:
@@ -603,12 +820,15 @@ class KamaTuiApp(App[None]):
     # 空闲时尽力关闭会话，运行中退出界面时让任务继续由 Core 托管
     async def action_quit(self) -> None:
         if (
-            self._client is not None and self._session_id is not None
-            and not self._busy and not self._compacting
+            self._client is not None
+            and self._session_id is not None
+            and not self._busy
+            and not self._compacting
         ):
             try:
                 await asyncio.wait_for(
-                    self._client.send_command("session.close", {"session_id": self._session_id}), 1,
+                    self._client.send_command("session.close", {"session_id": self._session_id}),
+                    1,
                 )
             except (IpcError, OSError, TimeoutError, RuntimeError):
                 pass
@@ -640,7 +860,10 @@ class KamaTuiApp(App[None]):
 
         while True:
             client = SocketClient(
-                self._host, self._port, last_sequences=self._last_sequences, request_timeout=None,
+                self._host,
+                self._port,
+                last_sequences=self._last_sequences,
+                request_timeout=None,
             )
             self._client = None
             try:
@@ -650,9 +873,7 @@ class KamaTuiApp(App[None]):
                 await asyncio.sleep(self.RECONNECT_DELAY)
                 continue
 
-            header.update(
-                f"[bold]KamaClaude[/bold]  [dim]{self._host}:{self._port}[/dim]"
-            )
+            header.update(f"[bold]KamaClaude[/bold]  [dim]{self._host}:{self._port}[/dim]")
             loop_task = asyncio.create_task(client.run_event_loop())
 
             # 保存已渲染的运行游标，重连时只补发缺失事件
@@ -671,9 +892,16 @@ class KamaTuiApp(App[None]):
                     "topics": ["run.*", "step.*", "tool.*", "llm.token", "llm.usage", "log.*"],
                     "scope": "global",
                 }
-                params["topics"].extend([
-                    "session.*", "permission.*", "context.*", "llm.stream_reset",
-                ])
+                params["topics"].extend(
+                    [
+                        "session.*",
+                        "permission.*",
+                        "context.*",
+                        "llm.stream_reset",
+                        "subagent.*",
+                        "skill.*",
+                    ]
+                )
                 if self._last_run_id is not None:
                     params["replay_from_run"] = self._last_run_id
                     params["after_seq"] = self._last_sequences.get(self._last_run_id, 0)
@@ -682,7 +910,8 @@ class KamaTuiApp(App[None]):
                     try:
                         # 这里主要用返回的 status 同步输入状态，不是把返回的旧消息重新画到界面。
                         history = await client.send_command(
-                            "session.get_history", {"session_id": self._session_id},
+                            "session.get_history",
+                            {"session_id": self._session_id},
                         )
                         # session 事件不会写入单轮回放文件，重连后读取当前状态补齐。
                         self._busy = history["status"] == "running"
@@ -743,7 +972,8 @@ class KamaTuiApp(App[None]):
                 self._refresh_prompt()
             elif t == "session.waiting_for_input":
                 if (
-                    self._active_run_id is not None and event.get("last_run_id") is not None
+                    self._active_run_id is not None
+                    and event.get("last_run_id") is not None
                     and event["last_run_id"] != self._active_run_id
                 ):
                     return
@@ -762,7 +992,8 @@ class KamaTuiApp(App[None]):
             tool_use_id = str(event.get("tool_use_id", ""))
             if tool_use_id not in self._pending_permission_blocks:
                 permission_block = PermissionBlock(
-                    tool_use_id, str(event.get("tool_name", "")),
+                    tool_use_id,
+                    str(event.get("tool_name", "")),
                     str(event.get("param_preview", "")),
                 )
                 self._pending_permission_blocks[tool_use_id] = permission_block
@@ -777,6 +1008,34 @@ class KamaTuiApp(App[None]):
             tool_use_id = str(event.get("tool_use_id", ""))
             if tool_use_id in self._pending_permission_blocks:
                 self._resolve_permission(tool_use_id, str(event.get("decision", "denied")))
+            return
+
+        if t == "skill.invoked":
+            self._append(
+                Static(
+                    f"[cyan]/{escape(str(event.get('skill_name', '')))}[/cyan] "
+                    f"{escape(_preview(str(event.get('arguments', '')), 80))}",
+                    classes="log-line",
+                )
+            )
+            return
+        if t == "subagent.started":
+            description = str(event.get("description", ""))
+            self._subagent_run_ids[run_id] = description
+            self._subagent_start_times[run_id] = time.monotonic()
+            self._append(Static(f"  ┌─ [cyan]{escape(description)}[/cyan]", classes="log-line"))
+            return
+        if t == "subagent.finished":
+            description = self._subagent_run_ids.pop(run_id, run_id)
+            started = self._subagent_start_times.pop(run_id, time.monotonic())
+            status = escape(str(event.get("status", "")))
+            self._append(
+                Static(
+                    f"  └─ {escape(description)}  {status}  {time.monotonic() - started:.1f}s",
+                    classes="log-line",
+                )
+            )
+            self._break_llm(run_id)
             return
 
         if t == "llm.stream_reset":
@@ -794,36 +1053,49 @@ class KamaTuiApp(App[None]):
                 self._append(block)
             self._current_llm = block
             self._current_llm_run = run_id
+            if run_id in self._subagent_run_ids:
+                block.styles.padding = (0, 2, 0, 6)
             block.append_token(token)
             return
 
         if t in {
-            "run.started", "step.started", "tool.call_started", "tool.call_finished",
-            "tool.call_failed", "llm.usage", "step.finished", "run.finished",
+            "run.started",
+            "step.started",
+            "tool.call_started",
+            "tool.call_finished",
+            "tool.call_failed",
+            "llm.usage",
+            "step.finished",
+            "run.finished",
         }:
             self._break_llm(run_id)
 
         if t == "run.started":
             run_id = escape(str(event.get("run_id", "")))
             goal = escape(str(event.get("goal", "")))
-            self._append(Static(
-                f"[bold cyan]▶ run[/bold cyan]  [dim]{run_id}[/dim]\n"
-                f"  [dim]goal:[/dim] {goal}",
-                classes="run-header",
-            ))
+            self._append(
+                Static(
+                    f"[bold cyan]▶ run[/bold cyan]  [dim]{run_id}[/dim]\n  [dim]goal:[/dim] {goal}",
+                    classes="run-header",
+                )
+            )
 
         elif t == "step.started":
             step = event.get("step", "")
-            self._append(Static(
-                f"[dim]── step {step} {'─' * 48}[/dim]",
-                classes="step-divider",
-            ))
+            self._append(
+                Static(
+                    f"[dim]── step {step} {'─' * 48}[/dim]",
+                    classes="step-divider",
+                )
+            )
 
         elif t == "tool.call_started":
             tool_use_id = str(event.get("tool_use_id", ""))
             tool_name = str(event.get("tool_name", ""))
             params = event.get("params") or {}
             tc_block = ToolCallBlock(tool_name, params)
+            if run_id in self._subagent_run_ids:
+                tc_block.styles.padding = (0, 2, 0, 6)
             self._pending_tool_blocks[(run_id, tool_use_id)] = tc_block
             self._append(tc_block)
 
@@ -844,7 +1116,9 @@ class KamaTuiApp(App[None]):
             if key in self._pending_tool_blocks:
                 if event.get("will_retry", False):
                     self._pending_tool_blocks[key].set_retry(
-                        error_msg, elapsed_ms, int(event.get("attempt") or 1),
+                        error_msg,
+                        elapsed_ms,
+                        int(event.get("attempt") or 1),
                     )
                 else:
                     tc_done = self._pending_tool_blocks.pop(key)
@@ -866,46 +1140,56 @@ class KamaTuiApp(App[None]):
                         is_error=True,
                     )
             if status == "success":
-                self._append(Static(
-                    f"[bold green]✓ completed[/bold green]  [dim]{steps} steps[/dim]",
-                    classes="run-ok",
-                ))
+                self._append(
+                    Static(
+                        f"[bold green]✓ completed[/bold green]  [dim]{steps} steps[/dim]",
+                        classes="run-ok",
+                    )
+                )
             else:
                 detail = f"  [dim]{reason}[/dim]" if reason else ""
-                self._append(Static(
-                    f"[bold red]✗ failed[/bold red]{detail}  [dim]{steps} steps[/dim]",
-                    classes="run-err",
-                ))
+                self._append(
+                    Static(
+                        f"[bold red]✗ failed[/bold red]{detail}  [dim]{steps} steps[/dim]",
+                        classes="run-err",
+                    )
+                )
 
         elif t == "llm.usage":
             self._last_context_pct = float(event.get("context_pct") or 0)
-            self._append(Static(
-                f"[dim]  tokens  "
-                f"in={event.get('input_tokens')} "
-                f"out={event.get('output_tokens')} "
-                f"cache={event.get('cache_read_input_tokens')}[/dim]  "
-                f"{self._render_ctx_bar(self._last_context_pct)}",
-                classes="usage",
-            ))
+            self._append(
+                Static(
+                    f"[dim]  tokens  "
+                    f"in={event.get('input_tokens')} "
+                    f"out={event.get('output_tokens')} "
+                    f"cache={event.get('cache_read_input_tokens')}[/dim]  "
+                    f"{self._render_ctx_bar(self._last_context_pct)}",
+                    classes="usage",
+                )
+            )
 
         elif t == "context.compacted":
             self._last_context_pct = 0.0
-            self._append(Static(
-                f"[bold cyan]Context compacted[/bold cyan]  "
-                f"original≈{event.get('original_tokens')} "
-                f"tokens → summary={event.get('summary_tokens')} tokens",
-                classes="log-line",
-            ))
+            self._append(
+                Static(
+                    f"[bold cyan]Context compacted[/bold cyan]  "
+                    f"original≈{event.get('original_tokens')} "
+                    f"tokens → summary={event.get('summary_tokens')} tokens",
+                    classes="log-line",
+                )
+            )
 
         elif t == "log.line":
             level = escape(str(event.get("level", "INFO")))
             color = "bold red" if level == "ERROR" else ("yellow" if level == "WARNING" else "dim")
-            self._append(Static(
-                f"[{color}]{level}[/{color}]  "
-                f"[dim]{escape(str(event.get('source', '')))}[/dim]  "
-                f"{escape(str(event.get('message', '')))}",
-                classes="log-line",
-            ))
+            self._append(
+                Static(
+                    f"[{color}]{level}[/{color}]  "
+                    f"[dim]{escape(str(event.get('source', '')))}[/dim]  "
+                    f"{escape(str(event.get('message', '')))}",
+                    classes="log-line",
+                )
+            )
 
 
 # TUI 入口：读取配置并启动 KamaTuiApp

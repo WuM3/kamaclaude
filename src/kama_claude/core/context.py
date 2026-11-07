@@ -18,6 +18,7 @@ class ExecutionContext:
     status: str = "running"  # "running" | "success" | "failed"
     reason: str | None = None
     result: str = ""
+    system_prompt_override: str | None = None
 
     # 初始化消息历史，优先使用 session 完整回放内容
     def __post_init__(self) -> None:
@@ -29,7 +30,7 @@ class ExecutionContext:
 
     # 返回当前 run 的 system prompt，必要时注入 session notes
     def system_prompt(self, base: str) -> str:
-        parts = [base]
+        parts = [self.system_prompt_override or base]
         if self.global_context.strip():
             parts.append("\n\n## Global Context\n" + self.global_context.strip())
         if self.project_context.strip():

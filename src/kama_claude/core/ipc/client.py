@@ -11,7 +11,7 @@ from kama_claude.core.ipc.protocol import IpcError, JsonRpcRequest
 __all__ = ["SocketClient", "IpcError"]
 
 EventHandler = Callable[[dict[str, Any]], Awaitable[None]]
-_MAX_LINE_BYTES = 1 * 1024 * 1024
+_MAX_LINE_BYTES = 64 * 1024 * 1024
 
 
 class SocketClient:
