@@ -2,6 +2,8 @@
 
 > 从一个 Agent 包办所有任务，走向可复用的工作流、明确的角色分工和可扩展的外部工具。
 
+核对日期：2026-11-07。以下以当前 `stage/s7` 的源码及工作区改动为准；原说明中的后台任务生命周期、Skill 参数传递和 MCP 错误处理已按代码修正。
+
 [![Stage](https://img.shields.io/badge/Stage-S7-2563eb)](#)
 ![Python](https://img.shields.io/badge/Python-3.12-3776ab)
 ![Asyncio](https://img.shields.io/badge/Async-asyncio-16803c)
@@ -46,6 +48,8 @@ flowchart TD
     class MM,MC,MT mcp;
 ```
 
+MCP 箭头表示“发现后仍需白名单允许”的候选路径；内建 `/review`、`/orchestrate` 默认均不开放 MCP 工具。
+
 ## 三大能力
 
 | 能力 | 组成 | 解决的问题 |
@@ -53,6 +57,8 @@ flowchart TD
 | **Skill** | Markdown frontmatter + 提示词模板 + 工具白名单 | 把审查、编排等常用流程封装成斜杠命令 |
 | **Subagent** | 独立 ExecutionContext + 角色配置 + AgentLoop | 把明确的子任务交给专门角色 |
 | **MCP** | 协议客户端 + BaseTool 适配器 | 使用外部服务器提供的工具 |
+
+用白话说：Skill 是“保存好的任务说明和工具清单”；子 Agent 是“另开一份消息记录去完成子任务”；MCP 适配器把“别的程序提供的工具”接进现有调用流程。子 Agent 仍在同一个 Core 进程里运行。
 
 ## Skill 文件结构
 
@@ -86,6 +92,10 @@ $ARGUMENTS
 
 支持 `<name>.md` 或 `<name>/SKILL.md` 两种命名。
 
+内建命令有 `/review`（审查代码）、`/orchestrate`（安排角色分工）、`/init`（生成项目上下文文件）、`/summarize`（提炼会话要点并保存 notes）。`/summarize` 不等同于 S6 的 `/compact`，不会仅因调用这个 Skill 就替换会话历史。TUI 输入 `/` 可以查看命令补全。
+
+参数会替换正文中的 `$ARGUMENTS`，展开后的正文参与本轮实际 system prompt；原始斜杠输入仍保存在会话历史中。正文引导模型选择工具，不是代码强制执行的阶段调度器。
+
 ## spawn_agent 参数
 
 | 参数 | 作用 |
@@ -109,15 +119,19 @@ $ARGUMENTS
 
 ```mermaid
 flowchart LR
-    P["协调者<br/>无文件工具"] -->|"spawn_agent"| A["planner<br/>read_file ✅<br/>write_file ❌"]
-    A -->|"spawn_agent"| B["executor<br/>read_file ✅<br/>write_file ✅"]
-    B -->|"spawn_agent"| C["reviewer<br/>read_file ✅<br/>write_file ❌"]
-    C --> R["协调者<br/>汇总"]
+    P["协调者<br/>无文件工具"] -->|"1. spawn_agent"| A["planner<br/>read_file ✅<br/>write_file ❌"]
+    A -->|"计划"| P
+    P -->|"2. spawn_agent，带上计划"| B["executor<br/>read_file ✅<br/>write_file ✅"]
+    B -->|"执行结果"| P
+    P -->|"3. spawn_agent，带上目标和结果"| C["reviewer<br/>read_file ✅<br/>write_file ❌"]
+    C -->|"审查结论"| P
     
     style A fill:#dbeafe,stroke:#2563eb
     style B fill:#dcfce7,stroke:#16a34a
     style C fill:#fee2e2,stroke:#dc2626
 ```
+
+三位角色均由父协调者创建；不是 planner 创建 executor、executor 再创建 reviewer。上述顺序由内建 Skill 的提示词要求，是否照做仍取决于模型响应。
 
 | 角色 | 职责 | 内建白名单 |
 |------|------|-----------|
@@ -171,7 +185,7 @@ flowchart TD
     F --> G{"Task 已结束？"}
     G -- 否 --> H["返回 still running"]
     G -- 是 --> I["检查 cancelled + exception"]
-    I --> J["读取 Context.result"]
+    I --> J["检查 Context.status，再读取 result"]
     E -. 同一对象 .-> J
 ```
 
@@ -183,6 +197,8 @@ flowchart TD
 | `ExecutionContext` | Agent 业务状态 | result 文本、status、失败原因 |
 
 `Task.result()` 正常返回 `None`，Agent 的业务结果在 `context.result` 中。
+
+聊天模式的注册表由 Session 持有并传给每个新 Runner，因此同一 Session 的后续消息仍能查询旧后台任务。父 Run 正常结束时任务可继续；取消父 Run、关闭 Session、one-shot 退出或 Core 关闭会取消并等待相关任务。注册表仍只存在于内存中，重启不能恢复运行中的协程。
 
 ## MCP 四层架构
 
@@ -229,7 +245,7 @@ async def invoke(self, params):
 |------|------|
 | `core/session/manager.py` | 命令解析、Skill 配置传递、runner 创建 |
 | `core/skills/loader.py` | 文件查找、frontmatter、参数替换 |
-| `core/runner.py` | 白名单过滤、依赖组装、后台注册表生命周期 |
+| `core/runner.py` | 白名单过滤、依赖组装、接收 Session 后台注册表 |
 | `core/agents/loader.py` | 角色配置加载 |
 | `core/agents/builtin/` | planner / executor / reviewer 内建定义 |
 | `core/subagent/tool.py` | spawn_agent 工具实现 |
@@ -242,20 +258,39 @@ async def invoke(self, params):
 
 | 边界 | 影响 |
 |------|------|
-| `/review` 和 `/orchestrate` 的 `None` 白名单 | 空列表 `[]` 不表示禁止所有工具，`None` 也不额外限制 |
+| 空白名单的语义 | `[]` 和 `None` 都不额外限制候选工具；内建 `/review` 和 `/orchestrate` 均有明确白名单 |
 | reviewer 拥有 `bash` | "只读角色"不是完整操作系统级只读保证 |
 | TaskManager ≠ BackgroundTaskRegistry | planner 创建的 `task_create` 记录 ≠ 启动子 Agent |
-| 跨消息新建 runner | 每条消息新建注册表，后续无法查询旧后台任务 |
+| 后台任务只保存在内存 | 同一 Session 可跨轮查询；没有重启恢复、并发上限、结果自动清理或独立总期限 |
 | 角色 `model` 字段未使用 | SpawnAgent 仍复用父 provider，不自动切模型 |
 | McpTool 的 `params_model = None` | 远端 JSON Schema 未变成本地 Pydantic 校验 |
-| call_tool 不检查 `result.isError` | 工具执行失败可能被当作成功文本返回 |
+| MCP 的支持范围 | 已识别 `result.isError` 并支持工具分页发现；仍未实现 Streamable HTTP 和完整多模态结果保留 |
+| MCP 协议版本 | 当前初始化只接受 `2024-11-05`，不能保证兼容任意最新服务器 |
+
+发现到的 MCP 工具也会传给子 Agent，但必须在相应角色白名单中获准。内建三个角色和 `/orchestrate` 默认没有加入这些外部工具名。
 
 ## 验证步骤
 
-1. **启动程序**：两个终端分别跑 `uv run kama-core` 和 `uv run kama-tui`
+1. **启动程序**：两个 PowerShell 终端都从项目根目录激活 `.venv`，再分别运行下面的命令。
 2. **验证 Skill**：在 TUI 输入 `/review src/kama_claude/core/loop.py`
 3. **验证子 Agent**：输入 `/orchestrate 对 src/kama_claude/core/runner.py 做重构风险分析，不修改任何文件`
 4. **验证 MCP**：配置 stdio 类型的 filesystem server，请求读取测试文件
+
+终端一保持 Core 运行：
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+python -m kama_claude.core
+```
+
+终端二启动 TUI：
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+python -m kama_claude.tui
+```
+
+需先配置模型凭据。以上任务是使用真实 Provider 的手动观察步骤，本次源码核对未发起真实模型请求，也未安装或调用官方 MCP 文件服务器。退出 TUI 用 `Ctrl+Q`，停止 Core 用其终端中的 `Ctrl+C`。
 
 ## 深度指南
 
@@ -276,3 +311,5 @@ async def invoke(self, params):
 | **`stage/s7`** | **← 你在这里** |
 | `s8` ⭐ | Windows 二次开发：SQLite 持久化 |
 | `s9` ⭐ | Windows 二次开发：统一摘要系统 |
+
+表中 `s8`、`s9` 是原资料列出的他人改造主题，不代表当前仓库已经实现或确定要实施的后续阶段。

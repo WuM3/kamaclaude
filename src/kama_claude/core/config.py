@@ -62,7 +62,7 @@ class McpServerConfig:
     transport: str = "stdio"  # "stdio" | "tcp"
     command: str = ""  # stdio 专用：可执行文件路径
     args: list[str] = field(default_factory=list)
-    env: dict[str, str] = field(default_factory=dict)
+    env: dict[str, str] = field(default_factory=dict, repr=False)
     host: str = "localhost"  # tcp 专用
     port: int = 3000  # tcp 专用
 
@@ -267,12 +267,27 @@ def _apply_toml(config: KamaConfig, data: dict[str, Any]) -> None:
         servers_raw = mcp.get("servers", [])
         if not isinstance(servers_raw, list):
             raise SystemExit("Config error: mcp.servers must be an array of tables")
+        names: set[str] = set()
         for i, srv in enumerate(servers_raw):
             if not isinstance(srv, dict):
                 raise SystemExit(f"Config error: mcp.servers[{i}] must be a table")
+            unknown_server = set(srv) - {
+                "name",
+                "transport",
+                "command",
+                "args",
+                "env",
+                "host",
+                "port",
+            }
+            if unknown_server:
+                raise SystemExit(f"Unknown MCP server keys: {', '.join(sorted(unknown_server))}")
             name = srv.get("name")
             if not isinstance(name, str) or not name:
                 raise SystemExit(f"Config error: mcp.servers[{i}].name must be a non-empty string")
+            if name in names:
+                raise SystemExit(f"Config error: duplicate MCP server name: {name}")
+            names.add(name)
             transport = srv.get("transport", "stdio")
             if transport not in ("stdio", "tcp"):
                 raise SystemExit(f"mcp.servers[{i}].transport must be 'stdio' or 'tcp'")
@@ -284,25 +299,35 @@ def _apply_toml(config: KamaConfig, data: dict[str, Any]) -> None:
                 s.command = val
             if "args" in srv:
                 val = srv["args"]
-                if not isinstance(val, list):
-                    raise SystemExit(f"Config error: mcp.servers[{i}].args must be an array")
-                s.args = [str(a) for a in val]
+                if not isinstance(val, list) or any(not isinstance(a, str) for a in val):
+                    raise SystemExit(f"Config error: mcp.servers[{i}].args must be a string array")
+                s.args = val
             if "env" in srv:
                 val = srv["env"]
-                if not isinstance(val, dict):
-                    raise SystemExit(f"Config error: mcp.servers[{i}].env must be a table")
-                s.env = {str(k): str(v) for k, v in val.items()}
+                if not isinstance(val, dict) or any(not isinstance(v, str) for v in val.values()):
+                    raise SystemExit(f"Config error: mcp.servers[{i}].env values must be strings")
+                s.env = val
             if "host" in srv:
                 val = srv["host"]
-                if not isinstance(val, str):
-                    raise SystemExit(f"Config error: mcp.servers[{i}].host must be a string")
+                if not isinstance(val, str) or not val:
+                    raise SystemExit(
+                        f"Config error: mcp.servers[{i}].host must be a non-empty string"
+                    )
                 s.host = val
             if "port" in srv:
                 val = srv["port"]
-                if not isinstance(val, int):
-                    raise SystemExit(f"Config error: mcp.servers[{i}].port must be an integer")
+                if type(val) is not int or not 1 <= val <= 65535:
+                    raise SystemExit(f"Config error: mcp.servers[{i}].port must be in 1..65535")
                 s.port = val
-            config.mcp.servers.append(s)
+            if s.transport == "stdio" and not s.command.strip():
+                raise SystemExit(f"Config error: mcp.servers[{i}].command is required for stdio")
+            # 本地同名配置替换全局定义，避免启动两个工具前缀相同的服务器。
+            for index, existing in enumerate(config.mcp.servers):
+                if existing.name == s.name:
+                    config.mcp.servers[index] = s
+                    break
+            else:
+                config.mcp.servers.append(s)
 
 
 # 用 KAMA_* 环境变量覆盖 config 中对应字段（若变量已设置）

@@ -77,6 +77,8 @@ class SocketServer:
 
         # 真正启动监听
         self._closing = False
+        # 登记的是新连接回调；TUI connect() 建立连接后，asyncio 才调用 _handle_connection。
+        # reader/writer 由 asyncio 为该连接提供，不是发送端 write() 直接调用接收端方法。
         self._server = await asyncio.start_server(
             self._handle_connection,
             host=self._host,
@@ -117,6 +119,7 @@ class SocketServer:
         try:
             if self._closing:
                 return
+            # 新连接已经建立；进入持续读请求的循环，没有数据时等在 reader.readline()。
             await self._read_loop(reader, writer)
         except OSError:
             logger.debug("client connection lost: %s", peer)
@@ -154,6 +157,7 @@ class SocketServer:
         try:
             while True:
                 try:
+                    # 一行是一条应用层 JSON-RPC 消息，不等于一个 TCP 包；换行由发送端 _write 添加。
                     line = await reader.readline()
                 except ValueError:
                     await self._send(writer, make_error(None, INVALID_REQUEST, "Request too large"))
@@ -161,6 +165,7 @@ class SocketServer:
 
                 if not line or self._closing:
                     return
+                # 读取按行进行，处理交给独立 Task；本轮 Run 未结束也能继续读取审批等请求。
                 task = asyncio.create_task(dispatch(line))
                 pending.add(task)
                 task.add_done_callback(pending.discard)
@@ -179,6 +184,7 @@ class SocketServer:
             return
 
         try:
+            # req 是 Core 根据收到的 JSON 新建的对象；跨连接传来的是字节，不是 Python 对象。
             req = JsonRpcRequest.model_validate(raw)
         except ValidationError as e:
             await self._send(writer, make_error(None, INVALID_REQUEST, "Invalid Request", str(e)))
@@ -196,6 +202,7 @@ class SocketServer:
                 )
             )
 
+        # 例如 method="session.send_message"，取回 CoreApp.run 预先登记的 _session_send_handler。
         handler = self._handlers.get(req.method)
         if handler is None:
             await self._send(
@@ -206,6 +213,7 @@ class SocketServer:
 
         _writer_var.set(writer)
         try:
+            # 此时才调用取回的方法；传入 params 字典，由它继续启动 SessionManager.send_message。
             result = await handler(req.params)
         except IpcError as exc:
             await self._send(writer, make_error(req.id, exc.code, exc.message))

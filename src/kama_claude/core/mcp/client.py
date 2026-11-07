@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import shutil
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -14,8 +16,6 @@ class McpServerUnavailableError(Exception):
 
 
 class McpToolError(Exception):
-    """MCP server 返回的应用层错误（连接正常，但工具调用失败）"""
-
     pass
 
 
@@ -26,199 +26,235 @@ class McpToolDef:
     input_schema: dict[str, Any] = field(default_factory=dict)
 
 
-# 通过 stdio 或 TCP 与 MCP server 通信的 JSON-RPC 2.0 客户端
 class McpClient:
+    _STREAM_LIMIT = 64 * 1024 * 1024
+    _REQUEST_TIMEOUT = 30.0
+    _CLOSE_TIMEOUT = 2.0
+    _PROTOCOL_VERSION = "2024-11-05"
+
+    # 复用一条 stdio 或裸 TCP NDJSON 连接；锁保护完整的请求和响应交互。
     def __init__(self) -> None:
         self._id = 0
         self._proc: asyncio.subprocess.Process | None = None
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
-        self._transport = ""
         self._lock = asyncio.Lock()
         self._stderr_task: asyncio.Task[None] | None = None
 
-    _STREAM_LIMIT = 64 * 1024 * 1024  # 64 MB，防止大响应触发 LimitOverrunError
-
-    # 启动 stdio 子进程并完成 MCP initialize 握手
+    # 启动本地服务进程并握手；启动中断或协商失败时同样回收进程。
     async def connect_stdio(
         self,
         command: str,
         args: list[str],
         env: dict[str, str] | None = None,
     ) -> None:
-        import os
+        try:
+            async with asyncio.timeout(self._REQUEST_TIMEOUT):
+                # Windows 的 npx/npm 常由 .cmd 提供，按 PATH/PATHEXT 解析实际入口。
+                executable = shutil.which(command) or command
+                self._proc = await asyncio.create_subprocess_exec(
+                    executable,
+                    *args,
+                    env={**os.environ, **(env or {})},
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    limit=self._STREAM_LIMIT,
+                )
+                self._reader, self._writer = self._proc.stdout, self._proc.stdin
+                self._stderr_task = asyncio.create_task(self._drain_stderr())
+                await self._initialize()
+        except BaseException:
+            await self.close()
+            raise
 
-        merged_env = {**os.environ, **(env or {})}
-        self._proc = await asyncio.create_subprocess_exec(
-            command,
-            *args,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=merged_env,
-            limit=self._STREAM_LIMIT,
-        )
-        self._reader = self._proc.stdout
-        self._writer_proc = self._proc.stdin
-        self._transport = "stdio"
-        # 后台持续读取 stderr，防止管道缓冲区满导致子进程阻塞
-        self._stderr_task = asyncio.create_task(self._drain_stderr())
-        await self._initialize()
-
-    # 通过 TCP 连接到 MCP server 并完成 initialize 握手
+    # 连接约定使用换行 JSON 的专用 TCP 服务，不执行 HTTP 请求。
     async def connect_tcp(self, host: str, port: int) -> None:
-        self._reader, tcp_writer = await asyncio.open_connection(
-            host, port, limit=self._STREAM_LIMIT
-        )
-        self._tcp_writer = tcp_writer
-        self._transport = "tcp"
-        await self._initialize()
+        try:
+            async with asyncio.timeout(self._REQUEST_TIMEOUT):
+                self._reader, self._writer = await asyncio.open_connection(
+                    host,
+                    port,
+                    limit=self._STREAM_LIMIT,
+                )
+                await self._initialize()
+        except BaseException:
+            await self.close()
+            raise
 
-    # 发送 initialize 请求完成 MCP 握手
+    # 确认服务器选择了支持的协议版本，再发送 initialized 通知。
     async def _initialize(self) -> None:
-        await self._call(
+        response = await self._call(
             "initialize",
             {
-                "protocolVersion": "2024-11-05",
+                "protocolVersion": self._PROTOCOL_VERSION,
                 "capabilities": {},
-                "clientInfo": {"name": "kama-claude", "version": "0.1"},
+                "clientInfo": {"name": "kama-claude", "version": "0.0.1"},
             },
         )
+        if response.get("protocolVersion") != self._PROTOCOL_VERSION:
+            raise McpToolError("MCP server selected an unsupported protocol version")
         await self._notify("notifications/initialized", {})
 
-    # 列出 MCP server 提供的工具定义
+    # 按游标读取完整工具目录，拒绝重复游标和无法注册的工具定义。
     async def list_tools(self) -> list[McpToolDef]:
-        response = await self._call("tools/list", {})
-        tools = []
-        for t in response.get("tools", []):
-            tools.append(
-                McpToolDef(
-                    name=t.get("name", ""),
-                    description=t.get("description", ""),
-                    input_schema=t.get("inputSchema", {}),
-                )
-            )
-        return tools
+        tools: list[McpToolDef] = []
+        cursors: set[str] = set()
+        names: set[str] = set()
+        params: dict[str, Any] = {}
+        while True:
+            response = await self._call("tools/list", params)
+            definitions = response.get("tools", [])
+            if not isinstance(definitions, list):
+                raise McpToolError("MCP tools/list must return a tools array")
+            for definition in definitions:
+                if not isinstance(definition, dict):
+                    raise McpToolError("Invalid MCP tool definition")
+                name = definition.get("name")
+                schema = definition.get("inputSchema", {})
+                if not isinstance(name, str) or not name or name in names:
+                    raise McpToolError("MCP tool names must be non-empty and unique")
+                if not isinstance(schema, dict):
+                    raise McpToolError(f"MCP tool {name!r} has an invalid inputSchema")
+                names.add(name)
+                tools.append(McpToolDef(name, str(definition.get("description", "")), schema))
+            cursor = response.get("nextCursor")
+            if cursor is None:
+                return tools
+            if not isinstance(cursor, str) or not cursor or cursor in cursors:
+                raise McpToolError("MCP tools/list returned an invalid or repeated cursor")
+            cursors.add(cursor)
+            params = {"cursor": cursor}
 
-    # 调用远端工具，连接失败和工具错误分别抛出对应异常
+    # 远端业务错误转为异常，再由 McpTool 变成模型可见的失败结果。
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> str:
         response = await self._call("tools/call", {"name": name, "arguments": arguments})
         parts: list[str] = []
-        for item in response.get("content", []):
+        content = response.get("content", [])
+        if not isinstance(content, list):
+            raise McpToolError("Invalid MCP tool result content")
+        for item in content:
+            if not isinstance(item, dict):
+                raise McpToolError("Invalid MCP content block")
             if item.get("type") == "text":
-                parts.append(str(item["text"]))
-        return "\n".join(parts)
+                parts.append(str(item.get("text", "")))
+            elif item.get("type") == "resource" and isinstance(item.get("resource"), dict):
+                resource = item["resource"]
+                parts.append(str(resource.get("text", resource.get("uri", ""))))
+            else:
+                parts.append(f"[MCP {item.get('type', 'unknown')} content]")
+        result = "\n".join(parts)
+        if response.get("isError"):
+            raise McpToolError(result or "MCP tool execution failed")
+        return result
 
-    # 后台任务：持续读取 stderr 并记录日志，防止管道缓冲区满
+    # 持续排空 stderr，避免服务的日志阻塞其 stdout 响应。
     async def _drain_stderr(self) -> None:
         if self._proc is None or self._proc.stderr is None:
             return
-        try:
-            while True:
-                line = await self._proc.stderr.readline()
-                if not line:
-                    break
-                stderr_line = line.decode(errors="replace").rstrip()
-                if stderr_line:
-                    log.debug("mcp stderr: %s", stderr_line)
-        except asyncio.CancelledError:
-            pass
-        except Exception:
-            log.debug("mcp stderr drain stopped", exc_info=True)
+        while data := await self._proc.stderr.read(8192):
+            log.debug("mcp stderr: %s", data.decode("utf-8", errors="replace").rstrip())
 
-    # 关闭连接并终止 stdio 子进程
+    # 先关闭输入并等待退出，再逐级终止；始终等待进程回收并收走 stderr 任务。
     async def close(self) -> None:
-        # 先取消 stderr 读取任务
-        if self._stderr_task is not None:
-            self._stderr_task.cancel()
-            try:
-                await self._stderr_task
-            except asyncio.CancelledError:
-                pass
-            self._stderr_task = None
-        if self._transport == "stdio" and self._proc is not None:
-            try:
-                self._proc.terminate()
-                await asyncio.wait_for(self._proc.wait(), timeout=5.0)
-            except Exception:
-                try:
-                    self._proc.kill()
-                except Exception:
-                    pass
-        elif self._transport == "tcp":
-            writer = getattr(self, "_tcp_writer", None)
+        writer, self._writer = self._writer, None
+        self._reader = None
+        try:
             if writer is not None:
                 writer.close()
+            if self._proc is not None:
+                proc = self._proc
                 try:
-                    await writer.wait_closed()
-                except Exception:
+                    await asyncio.wait_for(proc.wait(), self._CLOSE_TIMEOUT)
+                except TimeoutError:
+                    if proc.returncode is None:
+                        proc.terminate()
+                    try:
+                        await asyncio.wait_for(proc.wait(), self._CLOSE_TIMEOUT)
+                    except TimeoutError:
+                        if proc.returncode is None:
+                            proc.kill()
+                        await proc.wait()
+            if writer is not None:
+                try:
+                    await asyncio.wait_for(writer.wait_closed(), self._CLOSE_TIMEOUT)
+                except (OSError, TimeoutError):
                     pass
+        finally:
+            if self._stderr_task is not None:
+                self._stderr_task.cancel()
+                await asyncio.gather(self._stderr_task, return_exceptions=True)
+                self._stderr_task = None
+            self._proc = None
 
-    # 发送 JSON-RPC 请求并等待响应；id 比较用字符串兼容服务端返回字符串 id 的情况
+    # 每次 RPC 使用总截止时间，通知和无关帧不能无限延长等待。
     async def _call(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         self._id += 1
-        req_id = self._id
-        req_id_str = str(req_id)
-        request = {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}
-        async with self._lock:
-            await self._write_line(json.dumps(request))
-            while True:
-                line = await self._read_line()
-                try:
-                    msg = json.loads(line)
-                except json.JSONDecodeError:
-                    log.debug("mcp: ignoring non-JSON line: %r", line[:200])
-                    continue
-                msg_id = msg.get("id")
-                if msg_id is None:
-                    # server-initiated notification，忽略
-                    log.debug("mcp: received server notification: %s", msg.get("method"))
-                    continue
-                if str(msg_id) == req_id_str:
-                    if "error" in msg:
-                        err = msg["error"]
-                        raise McpToolError(
-                            f"{err.get('message', str(err))} (code={err.get('code')})"
-                        )
-                    result: dict[str, Any] = msg.get("result", {})
+        request_id = self._id
+        try:
+            async with asyncio.timeout(self._REQUEST_TIMEOUT), self._lock:
+                await self._write_line(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "method": method,
+                        "params": params,
+                    }
+                )
+                while True:
+                    line = await self._read_line()
+                    try:
+                        message = json.loads(line)
+                    except json.JSONDecodeError:
+                        log.debug("mcp: ignoring invalid JSON frame")
+                        continue
+                    if not isinstance(message, dict):
+                        continue
+                    if "method" in message:
+                        if "id" in message:
+                            await self._answer_server_request(message)
+                        continue
+                    if str(message.get("id")) != str(request_id):
+                        continue
+                    if "error" in message:
+                        raise McpToolError(str(message["error"]))
+                    result = message.get("result")
+                    if not isinstance(result, dict):
+                        raise McpToolError("MCP response must contain a result object")
                     return result
+        except TimeoutError as exc:
+            raise McpServerUnavailableError(f"MCP request timed out: {method}") from exc
+        except (OSError, ValueError) as exc:
+            raise McpServerUnavailableError(f"MCP connection failed: {exc}") from exc
 
-    # 发送 JSON-RPC 通知（无响应）
+    # 回答服务器的 ping；未声明支持的客户端能力明确拒绝，避免双方互等。
+    async def _answer_server_request(self, request: dict[str, Any]) -> None:
+        response: dict[str, Any] = {"jsonrpc": "2.0", "id": request["id"]}
+        if request["method"] == "ping":
+            response["result"] = {}
+        else:
+            response["error"] = {"code": -32601, "message": "Unsupported client method"}
+        await self._write_line(response)
+
+    # JSON-RPC 通知没有请求编号，也不等候响应。
     async def _notify(self, method: str, params: dict[str, Any]) -> None:
-        notification = {"jsonrpc": "2.0", "method": method, "params": params}
-        await self._write_line(json.dumps(notification))
+        await self._write_line({"jsonrpc": "2.0", "method": method, "params": params})
 
-    # 向 MCP server 写入一行 JSON
-    async def _write_line(self, line: str) -> None:
-        data = (line + "\n").encode()
-        if self._transport == "stdio":
-            w = self._proc.stdin if self._proc else None
-            if w is None:
-                raise McpServerUnavailableError("stdio writer unavailable")
-            w.write(data)
-            await w.drain()
-        elif self._transport == "tcp":
-            w = getattr(self, "_tcp_writer", None)
-            if w is None:
-                raise McpServerUnavailableError("tcp writer unavailable")
-            w.write(data)
-            await w.drain()
+    # 将一条 JSON-RPC 消息编码为 UTF-8 NDJSON 后刷新管道。
+    async def _write_line(self, message: dict[str, Any]) -> None:
+        if self._writer is None or self._writer.is_closing():
+            raise McpServerUnavailableError("MCP writer unavailable")
+        self._writer.write((json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8"))
+        await self._writer.drain()
 
-    # 从 MCP server 读取一行 JSON；跳过空行，仅 EOF（b""）才视为连接断开
+    # 只跳过空行；EOF、超长帧和损坏的 UTF-8 均交给请求方处理。
     async def _read_line(self) -> str:
         if self._reader is None:
-            raise McpServerUnavailableError("reader unavailable")
+            raise McpServerUnavailableError("MCP reader unavailable")
         while True:
-            try:
-                data = await asyncio.wait_for(self._reader.readline(), timeout=30.0)
-            except TimeoutError:
-                raise McpServerUnavailableError("MCP server read timeout")
-            except asyncio.LimitOverrunError as exc:
-                raise McpServerUnavailableError(
-                    f"MCP response too large (>{self._STREAM_LIMIT // 1024 // 1024}MB): {exc}"
-                ) from exc
-            if data == b"":
+            data = await self._reader.readline()
+            if not data:
                 raise McpServerUnavailableError("MCP server closed connection")
-            line = data.decode(errors="replace").strip()
+            line = data.decode("utf-8").strip()
             if line:
                 return line

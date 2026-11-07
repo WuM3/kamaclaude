@@ -36,6 +36,7 @@ class AgentLoop:
         on_messages: Callable[[list[dict[str, Any]]], None] | None = None,
         permission_manager: PermissionManager | None = None,
         session_id: str = "",
+        permission_namespace: str = "",
         compactor: Compactor | None = None,
         compact_threshold: float = 0.0,
         tool_result_limit: int = 8_000,
@@ -47,6 +48,7 @@ class AgentLoop:
         self._on_messages = on_messages
         self._permission_manager = permission_manager
         self._session_id = session_id
+        self._permission_namespace = permission_namespace
         self._compactor = compactor
         self._compact_threshold = compact_threshold
         self._tool_result_limit = tool_result_limit
@@ -61,6 +63,8 @@ class AgentLoop:
 
     # 驱动 plan→act→observe 循环直到上下文终止；CancelledError 向上传播
     async def run(self, context: ExecutionContext) -> None:
+        # Runner 传父 Context，SpawnAgentTool._run_child 传子 Context；同一个方法可运行不同对象。
+        # 以下 context 始终是这次调用收到的对象，不因当前在等待一个子任务就自动变成子 Context。
         while not context.is_done():
             context.step += 1
             await self._bus.publish(
@@ -114,14 +118,18 @@ class AgentLoop:
                             # input={"subject": "读取样例数字"}；模型此时只提出了要求。
                             # 把请求和 Runner 准备好的工具名录交给 invoke_tool，进入 invocation.py。
                             # 校验参数、限时调用工具并发布事件；普通工具错误转为结果，取消继续传播。
+                            # 若当前是父 Loop 且 tc.name="spawn_agent"，本行等待创建子任务的工具返回。
                             result = await invoke_tool(
                                 self._registry, tc, self._bus, context.run_id,
                                 permission_manager=self._permission_manager,
                                 session_id=self._session_id,
+                                permission_namespace=self._permission_namespace,
                             )
                             # 工具完成后返回到这里；result 是 ToolResult，content 是结果文字。
                             # task_create 成功时，content 是任务 JSON 字符串，含新任务的编号。
                             # 将它与 tc.id 对上并追加到 messages，下一轮模型才知道创建结果。
+                            # spawn_agent 前台：content 来自 child_context.result，但这里 context 仍是父对象。
+                            # spawn_agent 后台：content 先是启动信息/run_id；本次加入父 messages 的还不是子结论。
                             context.add_tool_result(tc.id, result.content, is_error=result.is_error)
                     finally:
                         # 同一步的多个结果仍是一条 user 消息。取消时也保存已完成的结果；
@@ -139,6 +147,7 @@ class AgentLoop:
 
                 # 同一轮既完成目标又到达上限时，以完成目标为准。
                 if response.stop_reason == "end_turn":
+                    # 子 Loop 调到这里时写的是子 result；随后 SpawnAgentTool 才把它包装并交回父 Loop。
                     context.result = response.text or ""
                     context.mark_success()
                 elif context.step >= context.max_steps:

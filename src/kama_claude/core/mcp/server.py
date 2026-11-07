@@ -12,13 +12,19 @@ log = logging.getLogger(__name__)
 
 # 管理所有 MCP server 连接的生命周期：启动、工具发现、注册、关闭
 class McpServerManager:
+    # 只有连接和工具发现都成功后，才将服务暴露给 Runner。
     def __init__(self) -> None:
         self._clients: dict[str, McpClient] = {}
         self._tools: list[McpTool] = []
 
     # 依次连接每个 MCP server，发现工具后缓存供后续 registry 使用；失败时记录日志并跳过
     async def start_all(self, servers: list[McpServerConfig]) -> None:
+        await self.stop_all()
         for cfg in servers:
+            if cfg.name in self._clients:
+                log.error("mcp: duplicate server name '%s', skipping", cfg.name)
+                continue
+            client: McpClient | None = None
             try:
                 client = await self._connect(cfg)
                 tool_defs = await client.list_tools()
@@ -31,6 +37,12 @@ class McpServerManager:
                 )
             except Exception:
                 log.exception("mcp: server '%s' failed to start, skipping", cfg.name)
+                if client is not None:
+                    await client.close()
+            except BaseException:
+                if client is not None:
+                    await client.close()
+                raise
 
     # 将所有已发现的 MCP 工具注册到指定 registry
     def register_tools(self, registry: ToolRegistry) -> None:
@@ -50,6 +62,7 @@ class McpServerManager:
             except Exception:
                 log.warning("mcp: error closing server '%s'", name)
         self._clients.clear()
+        self._tools.clear()
 
     # 根据 transport 类型建立连接
     async def _connect(self, cfg: McpServerConfig) -> McpClient:

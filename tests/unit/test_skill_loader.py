@@ -104,3 +104,33 @@ def test_project_overrides_global(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert skill is not None
     assert skill.description == "local override"
     assert "local system prompt" in skill.system_prompt_template
+
+
+# 功能：补全列表与实际解析使用相同优先级，支持目录文件和 description 块标量。
+# 设计：同名 flat/目录和用户全局定义同时存在，避免列表展示一份而执行另一份。
+def test_listing_matches_resolution_and_scopes_tool_lists(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    root = tmp_path / ".kama/skills"
+    (root / "custom").mkdir(parents=True)
+    (root / "custom/SKILL.md").write_text("目录版本", encoding="utf-8")
+    (root / "custom.md").write_text(
+        '---\nname: custom\ndescription: >\n  第一行\n  第二行\n'
+        'allowed_tools: [read_file, "list_dir"]\n'
+        'tags:\n  - write_file\n---\n目标 $ARGUMENTS\n', encoding="utf-8",
+    )
+    global_path = tmp_path / "home/.kama/skills"
+    global_path.mkdir(parents=True)
+    (global_path / "custom.md").write_text("全局版本", encoding="utf-8")
+    loader = SkillLoader()
+    actual = loader.resolve("custom")
+    assert actual is not None and actual.description == "第一行 第二行"
+    assert actual.allowed_tools == ["read_file", "list_dir"]
+    assert next(skill for skill in loader.list_all_skills() if skill.name == "custom") == actual
+
+
+@pytest.mark.parametrize("name", ["../outside", "a/b", "a\\b", "", "."])
+# 功能：斜杠名称不能绕过搜索目录读取任意文件。
+# 设计：直接传入路径形态的名称，覆盖 Windows 和 POSIX 两种分隔符。
+def test_skill_names_are_not_paths(name: str) -> None:
+    assert SkillLoader().resolve(name) is None

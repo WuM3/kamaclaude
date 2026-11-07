@@ -6,7 +6,6 @@ import os
 from datetime import UTC, datetime
 from typing import Any
 
-import anthropic
 import httpx
 
 from kama_claude.core.bus.events import (
@@ -51,6 +50,8 @@ class AnthropicProvider:
             api_key = os.environ.get("ANTHROPIC_API_KEY")
             if not api_key:
                 raise SystemExit("ANTHROPIC_API_KEY not set")
+            import anthropic
+
             self._client: Any = anthropic.AsyncAnthropic(api_key=api_key)
         else:
             self._client = client
@@ -67,6 +68,8 @@ class AnthropicProvider:
         step: int = 0,
         system: str | None = None,
     ) -> LlmResponse:
+        import anthropic
+
         await bus.publish(
             LlmModelSelectedEvent(run_id=run_id, model=self._model, strategy="static", ts=_now())
         )

@@ -72,6 +72,7 @@ async def invoke_tool(
     *,
     permission_manager: PermissionManager | None = None,
     session_id: str = "",
+    permission_namespace: str = "",
 ) -> ToolResult:
     try:
         return await registry.invoke_once(
@@ -79,6 +80,7 @@ async def invoke_tool(
             lambda: _invoke_tool(
                 registry, tool_call, bus, run_id, timeout,
                 permission_manager=permission_manager, session_id=session_id,
+                permission_namespace=permission_namespace,
             ),
         )
     except ToolCallConflictError as exc:
@@ -95,6 +97,7 @@ async def _invoke_tool(
     *,
     permission_manager: PermissionManager | None,
     session_id: str,
+    permission_namespace: str,
 ) -> ToolResult:
     t0 = time.monotonic()
 
@@ -113,6 +116,7 @@ async def _invoke_tool(
         return int((time.monotonic() - t0) * 1000)
 
     # 从注册表取回实际工具对象，例如 TaskCreateTool 内部持有本轮 TaskManager。
+    # S7 例：tool_call.name="spawn_agent"，这里得到 Runner 保存的 SpawnAgentTool，还没创建子任务。
     tool = registry.get(tool_call.name)
     if tool is None:
         return await _fail(
@@ -121,6 +125,7 @@ async def _invoke_tool(
         )
 
     # 先看这个工具的必填参数；task_create 要求 subject，缺少就返回错误给 Loop。
+    # spawn_agent 要求 description、prompt；这一关只看键是否存在，空文本等留给下一关检查。
     required: list[str] = cast(list[str], tool.input_schema.get("required", []))
     missing = [p for p in required if p not in tool_call.input]
     if missing:
@@ -134,6 +139,7 @@ async def _invoke_tool(
         try:
             # model_validate 返回校验后的模型：补默认值、转换合法类型、忽略多余字段。
             # 审批和执行都用它导出的同一份参数，避免“用户批准的”和“工具执行的”不一致。
+            # spawn_agent 使用 SpawnAgentParams；若没传 run_in_background，这里会补 False。
             params = tool.params_model.model_validate(params).model_dump()
         except ValidationError as exc:
             return await _fail(
@@ -142,33 +148,41 @@ async def _invoke_tool(
             )
 
     if permission_manager is not None:
+        # 子 Agent 的模型可能复用 tool_use_id；审批令牌按子 Run 隔离，历史中的模型 ID 保持原样。
+        approval_id = (
+            f"{permission_namespace}/{tool_call.id}" if permission_namespace else tool_call.id
+        )
         # 将审批请求发布到总线，交给真实 IPC、界面和事件记录器
         async def _emit_permission(raw: dict[str, Any]) -> None:
             await bus.publish(PermissionRequestedEvent(**raw, run_id=run_id))
 
+        # 上面只是定义回调；check_and_wait 需要询问用户时才调用它，并等待 TUI 返回审批决定。
+        # 本次审批通过前，不会进入下方 tool.invoke；自动允许时则无需显示卡片。
         allowed, decision = await permission_manager.check_and_wait(
-            tool_use_id=tool_call.id,
+            tool_use_id=approval_id,
             tool_name=tool_call.name,
             params=params,
             session_id=session_id,
             event_emitter=_emit_permission,
         )
         if allowed:
+            # 允许：需要时发布批准通知，然后继续向下执行；事件只是记录/展示这次决定。
             if decision not in ("auto_allow",):
                 await bus.publish(
                     PermissionGrantedEvent(
                         run_id=run_id,
-                        tool_use_id=tool_call.id,
+                        tool_use_id=approval_id,
                         decision=decision,
                         ts=_now(),
                     )
                 )
         else:
+            # 拒绝或审批超时：生成失败 ToolResult 返回父 Loop，直接跳过工具执行。
             if decision != "auto_deny":
                 await bus.publish(
                     PermissionDeniedEvent(
                         run_id=run_id,
-                        tool_use_id=tool_call.id,
+                        tool_use_id=approval_id,
                         decision=decision,
                         ts=_now(),
                     )
@@ -192,6 +206,8 @@ async def _invoke_tool(
         error_message: str | None = None
 
         try:
+            # 到这里才实际执行已批准的工具；等待的是该工具 invoke 的返回值，并限制执行时间。
+            # 本例实际进入 SpawnAgentTool.invoke；前台返回子任务结果，后台返回启动信息和编号。
             result = await asyncio.wait_for(
                 tool.invoke(dict(params)), timeout=timeout
             )

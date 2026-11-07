@@ -545,6 +545,7 @@ class KamaTuiApp(App[None]):
         self._slash_items: list[tuple[str, str]] = []
         self._subagent_run_ids: dict[str, str] = {}
         self._subagent_start_times: dict[str, float] = {}
+        self._subagent_parents: dict[str, str] = {}
         self._last_context_pct = 0.0
         self._compacting = False
         self._compact_task: asyncio.Task[None] | None = None
@@ -574,7 +575,8 @@ class KamaTuiApp(App[None]):
                 desc = skill.description.splitlines()[0] if skill.description else ""
                 if len(desc) > 60:
                     desc = desc[:57] + "..."
-                items.append((skill.name, desc))
+                if skill.name != "compact":
+                    items.append((skill.name, desc))
         except Exception:
             pass
         return items
@@ -582,6 +584,9 @@ class KamaTuiApp(App[None]):
     # 维护本地斜杠命令候选与输入选择
     def on_chat_text_area_slash_changed(self, event: ChatTextArea.SlashChanged) -> None:
         query = event.query
+        prompt = self._prompt()
+        if prompt is None or prompt.read_only or prompt.disabled:
+            query = None
         if query is None:
             try:
                 self.query_one(SlashCompleteWidget).remove()
@@ -592,6 +597,7 @@ class KamaTuiApp(App[None]):
             popup = self.query_one(SlashCompleteWidget)
             popup.set_query(query)
         except NoMatches:
+            self._slash_items = self._build_slash_items()
             popup = SlashCompleteWidget(self._slash_items)
             self.mount(popup, before="#prompt")
             popup.set_query(query)
@@ -599,7 +605,7 @@ class KamaTuiApp(App[None]):
     # 维护本地斜杠命令候选与输入选择
     def on_slash_complete_widget_selected(self, event: SlashCompleteWidget.Selected) -> None:
         prompt = self._prompt()
-        if prompt is not None:
+        if prompt is not None and not prompt.read_only and not prompt.disabled:
             prompt.text = f"/{event.skill_name} "
             prompt.move_cursor(prompt.document.end)
         try:
@@ -854,6 +860,16 @@ class KamaTuiApp(App[None]):
             self._current_llm = None
             self._current_llm_run = None
 
+    # 沿父 Run 链计算缩进，后台子任务不会改写主对话的运行游标或上下文条。
+    def _subagent_indent(self, run_id: str) -> int:
+        depth = 0
+        seen: set[str] = set()
+        while run_id in self._subagent_parents and run_id not in seen:
+            seen.add(run_id)
+            depth += 1
+            run_id = self._subagent_parents[run_id]
+        return 2 + 4 * depth
+
     # 管理 SocketClient 生命周期：连接、订阅事件、断线重连
     async def _socket_loop(self) -> None:
         header = self.query_one("#header", Label)
@@ -880,7 +896,11 @@ class KamaTuiApp(App[None]):
             async def on_event(event: dict[str, Any]) -> None:
                 run_id, seq = event.get("run_id"), event.get("seq")
                 if isinstance(run_id, str):
-                    self._last_run_id = run_id
+                    if run_id not in self._subagent_parents and event.get("type") not in {
+                        "subagent.started",
+                        "subagent.finished",
+                    }:
+                        self._last_run_id = run_id
                     if isinstance(seq, int):
                         self._last_sequences[run_id] = max(seq, self._last_sequences.get(run_id, 0))
                 self._handle_event(event)
@@ -1021,17 +1041,26 @@ class KamaTuiApp(App[None]):
             return
         if t == "subagent.started":
             description = str(event.get("description", ""))
+            self._subagent_parents[run_id] = str(event.get("parent_run_id", ""))
             self._subagent_run_ids[run_id] = description
             self._subagent_start_times[run_id] = time.monotonic()
-            self._append(Static(f"  ┌─ [cyan]{escape(description)}[/cyan]", classes="log-line"))
+            prefix = " " * max(2, self._subagent_indent(run_id) - 4)
+            self._append(
+                Static(
+                    f"{prefix}┌─ [cyan]{escape(description)}[/cyan]",
+                    classes="log-line",
+                )
+            )
             return
         if t == "subagent.finished":
             description = self._subagent_run_ids.pop(run_id, run_id)
             started = self._subagent_start_times.pop(run_id, time.monotonic())
             status = escape(str(event.get("status", "")))
+            prefix = " " * max(2, self._subagent_indent(run_id) - 4)
             self._append(
                 Static(
-                    f"  └─ {escape(description)}  {status}  {time.monotonic() - started:.1f}s",
+                    f"{prefix}└─ {escape(description)}  {status}  "
+                    f"{time.monotonic() - started:.1f}s",
                     classes="log-line",
                 )
             )
@@ -1053,8 +1082,8 @@ class KamaTuiApp(App[None]):
                 self._append(block)
             self._current_llm = block
             self._current_llm_run = run_id
-            if run_id in self._subagent_run_ids:
-                block.styles.padding = (0, 2, 0, 6)
+            if run_id in self._subagent_parents:
+                block.styles.padding = (0, 2, 0, self._subagent_indent(run_id))
             block.append_token(token)
             return
 
@@ -1071,6 +1100,8 @@ class KamaTuiApp(App[None]):
             self._break_llm(run_id)
 
         if t == "run.started":
+            if run_id in self._subagent_parents:
+                return
             run_id = escape(str(event.get("run_id", "")))
             goal = escape(str(event.get("goal", "")))
             self._append(
@@ -1081,6 +1112,8 @@ class KamaTuiApp(App[None]):
             )
 
         elif t == "step.started":
+            if run_id in self._subagent_parents:
+                return
             step = event.get("step", "")
             self._append(
                 Static(
@@ -1094,8 +1127,8 @@ class KamaTuiApp(App[None]):
             tool_name = str(event.get("tool_name", ""))
             params = event.get("params") or {}
             tc_block = ToolCallBlock(tool_name, params)
-            if run_id in self._subagent_run_ids:
-                tc_block.styles.padding = (0, 2, 0, 6)
+            if run_id in self._subagent_parents:
+                tc_block.styles.padding = (0, 2, 0, self._subagent_indent(run_id))
             self._pending_tool_blocks[(run_id, tool_use_id)] = tc_block
             self._append(tc_block)
 
@@ -1139,6 +1172,8 @@ class KamaTuiApp(App[None]):
                         0,
                         is_error=True,
                     )
+            if run_id in self._subagent_parents:
+                return
             if status == "success":
                 self._append(
                     Static(
@@ -1156,6 +1191,15 @@ class KamaTuiApp(App[None]):
                 )
 
         elif t == "llm.usage":
+            if run_id in self._subagent_parents:
+                self._append(
+                    Static(
+                        f"{' ' * self._subagent_indent(run_id)}[dim]tokens "
+                        f"in={event.get('input_tokens')} out={event.get('output_tokens')}[/dim]",
+                        classes="usage",
+                    )
+                )
+                return
             self._last_context_pct = float(event.get("context_pct") or 0)
             self._append(
                 Static(
@@ -1169,7 +1213,8 @@ class KamaTuiApp(App[None]):
             )
 
         elif t == "context.compacted":
-            self._last_context_pct = 0.0
+            if run_id not in self._subagent_parents:
+                self._last_context_pct = 0.0
             self._append(
                 Static(
                     f"[bold cyan]Context compacted[/bold cyan]  "

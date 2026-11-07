@@ -24,10 +24,14 @@ class EventBus:
 
     # 按注册顺序依次调用所有订阅者
     async def publish(self, event: BaseModel) -> None:
+        # event 是“发生了什么”的数据，不是 SocketServer 按 method 分发的 RPC 请求。
+        # 订阅者属于当前这个 Bus：父 Bus 可跨多轮复用，也可能登记了多个 Run 的 Writer。
         if isinstance(event, SequencedEvent):
             run_id = str(getattr(event, "run_id", "core"))
             seq = self._sequences.get(run_id, 0) + 1
             event.seq = seq
             self._sequences[run_id] = seq
         for handler in list(self._subscribers):
+            # 每个订阅者都收到同一事件，再自行过滤；例如 Writer 按 run_id，Broadcaster 按订阅筛选。
+            # publish 本身不按事件类型挑选工具执行，也不保证客户端此时已经画出事件。
             await handler(event)

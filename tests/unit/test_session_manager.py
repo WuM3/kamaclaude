@@ -16,6 +16,7 @@ from kama_claude.core.session.manager import (
 )
 from kama_claude.core.session.model import Session
 from kama_claude.core.session.store import SessionStore
+from kama_claude.core.subagent.registry import BackgroundTaskRegistry
 
 
 class _Runner:
@@ -29,6 +30,9 @@ class _Runner:
         store: SessionStore | None = None,
         system_prompt_override: str | None = None,
         tool_whitelist: list[str] | None = None,
+        background_tasks: BackgroundTaskRegistry | None = None,
+        skill_name: str | None = None,
+        skill_arguments: str = "",
     ) -> RunOutcome:
         assert run_id is not None
         assert session is not None

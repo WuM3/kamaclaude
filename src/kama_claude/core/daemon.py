@@ -153,6 +153,8 @@ class CoreApp:
     # 托管一轮会话消息，等待运行完成后返回本轮编号
     async def _session_send_handler(self, params: dict[str, Any]) -> SessionSendMessageResult:
         cmd = SessionSendMessageCommand.model_validate(params)
+        # SocketServer 传来的是用户原文，例如 "/orchestrate 分析 runner.py，不修改文件"。
+        # _start_session_run 内部 create_task(send_message(...))；随后 Manager 保存原文、解析 Skill。
         run_id, task = self._start_session_run(cmd.session_id, cmd.content)
         # shield 保护 Core 中的执行 Task：连接侧的等待被取消，不会顺带取消这个 Run。
         # 当前 handler 仍等整轮处理结束才返回；过程中的文字另走 event.push 通知。
@@ -303,6 +305,7 @@ class CoreApp:
         server.register("agent.run", self._agent_run_handler)
         server.register("event.subscribe", self._subscribe_handler)
         server.register("session.create", self._session_create_handler)
+        # 这里只保存方法引用；收到 method="session.send_message" 后才由 server 调用它。
         server.register("session.send_message", self._session_send_handler)
         server.register("session.get_history", self._session_history_handler)
         server.register("session.close", self._session_close_handler)
@@ -310,10 +313,11 @@ class CoreApp:
         server.register("permission.respond", self._permission_respond_handler)
 
         try:
-            addr = await server.start()
             self._mcp_manager = McpServerManager()
             if self._config.mcp.servers:
                 await self._mcp_manager.start_all(self._config.mcp.servers)
+            # 工具目录准备好后再接受客户端消息，首轮 Run 才不会漏掉仍在发现中的 MCP 工具。
+            addr = await server.start()
             logger.info("kama-core %s listening addr=%s", kama_claude.__version__, addr)
             logger.info("config: %s", self._config)
 
@@ -336,6 +340,8 @@ class CoreApp:
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
+                if self._sessions is not None:
+                    await self._sessions.shutdown()
                 if self._mcp_manager is not None:
                     await self._mcp_manager.stop_all()
                 await asyncio.gather(*self._maintenance_tasks, return_exceptions=True)

@@ -4,6 +4,8 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from kama_claude.core.skills.loader import _valid_name
+
 
 @dataclass
 class AgentProfile:
@@ -20,6 +22,8 @@ class AgentProfileLoader:
 
     # 查找指定角色配置；未找到返回 None
     def load(self, name: str) -> AgentProfile | None:
+        if not _valid_name(name):
+            return None
         for path in self._search_paths(name):
             if path.exists():
                 try:
@@ -40,10 +44,24 @@ class AgentProfileLoader:
         with open(path, "rb") as f:
             data = tomllib.load(f)
         agent = data.get("agent", {})
+        if not isinstance(agent, dict):
+            raise ValueError("agent must be a table")
+        if any(
+            not isinstance(agent.get(key, ""), str)
+            for key in (
+                "description",
+                "system_prompt",
+                "model",
+            )
+        ):
+            raise ValueError("agent text fields must be strings")
+        allowed = agent.get("allowed_tools", [])
+        if not isinstance(allowed, list) or any(not isinstance(tool, str) for tool in allowed):
+            raise ValueError("agent.allowed_tools must be a string list")
         return AgentProfile(
             name=name,
             description=agent.get("description", ""),
             system_prompt=agent.get("system_prompt", "").strip(),
-            allowed_tools=agent.get("allowed_tools", []),
+            allowed_tools=allowed,
             model=agent.get("model", ""),
         )

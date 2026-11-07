@@ -13,7 +13,6 @@ from kama_claude.core.bus.events import (
     SessionMessageReceivedEvent,
     SessionResumedEvent,
     SessionWaitingForInputEvent,
-    SkillInvokedEvent,
 )
 from kama_claude.core.config import CompactionConfig
 from kama_claude.core.events.bus import EventBus
@@ -21,6 +20,7 @@ from kama_claude.core.runs import new_run_id
 from kama_claude.core.session.model import Session, SessionMode, SessionStatus
 from kama_claude.core.session.store import SessionStore
 from kama_claude.core.skills.loader import SkillLoader
+from kama_claude.core.subagent.registry import BackgroundTaskRegistry
 
 if TYPE_CHECKING:
     from kama_claude.core.bus.commands import SessionCompactResult
@@ -59,6 +59,8 @@ class SessionManager:
         self._skill_loader = SkillLoader()
         self._sessions: dict[str, Session] = {}
         self._locks: dict[str, asyncio.Lock] = {}
+        # 后台子任务属于 Session；新一轮 Runner 仍能查询前一轮启动的任务。
+        self._background_tasks: dict[str, BackgroundTaskRegistry] = {}
 
     # 创建新 session 并写入 meta.json
     async def create(self, mode: SessionMode, title: str = "") -> Session:
@@ -76,6 +78,7 @@ class SessionManager:
         self._sessions[sid] = session
         # 每个 Session 各有一把锁。不同会话互不占用这把锁；创建会话还没有执行 Run。
         self._locks[sid] = asyncio.Lock()
+        self._background_tasks[sid] = BackgroundTaskRegistry()
         self._store.write_meta(session)
         await self._bus.publish(SessionCreatedEvent(session_id=sid, mode=mode, ts=ts))
         return session
@@ -111,7 +114,10 @@ class SessionManager:
                     await self._bus.publish(SessionResumedEvent(session_id=sid, ts=_now()))
                 await self._bus.publish(
                     SessionMessageReceivedEvent(
-                        session_id=sid, content=content, run_id=run_id, ts=_now(),
+                        session_id=sid,
+                        content=content,
+                        run_id=run_id,
+                        ts=_now(),
                     )
                 )
                 # _runner_factory 保存的是 CoreApp._new_runner；此处加括号才创建本轮 Runner。
@@ -120,34 +126,41 @@ class SessionManager:
                 goal = content
                 system_prompt_override: str | None = None
                 tool_whitelist: list[str] | None = None
+                skill_name: str | None = None
+                arguments = ""
                 if content.startswith("/"):
                     parts = content[1:].split(None, 1)
-                    skill_name = parts[0] if parts else ""
+                    name = parts[0] if parts else ""
                     arguments = parts[1] if len(parts) > 1 else ""
-                    skill = self._skill_loader.resolve(skill_name)
+                    # 例：/orchestrate 分析 runner.py → name="orchestrate"，arguments="分析 runner.py"。
+                    skill = self._skill_loader.resolve(name)
                     if skill is not None:
+                        # 读到的是模板和工具名列表；这里只把 $ARGUMENTS 换成任务原文，不创建子 Agent。
                         goal = self._skill_loader.render_prompt(skill, arguments)
                         system_prompt_override = goal
                         tool_whitelist = skill.allowed_tools or None
-                        await self._bus.publish(
-                            SkillInvokedEvent(
-                                skill_name=skill_name,
-                                arguments=arguments,
-                                run_id=run_id,
-                                ts=_now(),
-                            )
-                        )
+                        skill_name = name
 
                 runner = self._runner_factory()
+                # override 交给父 Context，白名单交给父工具表；skill_name/arguments 供事件展示。
+                # run_and_capture → Runner.run → 父 Loop.run；整个父 Run 结束后才从此 await 返回。
                 await runner.run_and_capture(
-                    goal, run_id=run_id, session=session, store=self._store,
-                    system_prompt_override=system_prompt_override, tool_whitelist=tool_whitelist,
+                    goal,
+                    run_id=run_id,
+                    session=session,
+                    store=self._store,
+                    system_prompt_override=system_prompt_override,
+                    tool_whitelist=tool_whitelist,
+                    background_tasks=self._background_tasks[sid],
+                    skill_name=skill_name,
+                    skill_arguments=arguments,
                 )
             finally:
                 # 成功、失败、取消都会到这里。恢复可输入，只表示能开始下一轮，
                 # 不表示目标已经成功；成功与否在 run.finished.status 中说明。
                 session.updated_at = _now()
                 if session.mode == "one_shot":
+                    await self._background_tasks[sid].cancel_all()
                     session.status = "closed"
                     self._store.write_meta(session)
                     await self._bus.publish(
@@ -173,10 +186,17 @@ class SessionManager:
         if lock.locked():
             raise HandlerError(SESSION_BUSY, "session busy")
         async with lock:
+            await self._background_tasks[sid].cancel_all()
             session.status = "closed"
             session.updated_at = _now()
             self._store.write_meta(session)
             await self._bus.publish(SessionClosedEvent(session_id=sid, ts=session.updated_at))
+
+    # Core 关闭时收走各会话的后台任务，先于关闭 MCP、广播器和 Trace。
+    async def shutdown(self) -> None:
+        await asyncio.gather(
+            *(registry.cancel_all() for registry in self._background_tasks.values())
+        )
 
     # 在会话锁保护下手动摘要并替换磁盘历史
     async def compact(self, sid: str, focus: str = "") -> SessionCompactResult:
@@ -189,36 +209,45 @@ class SessionManager:
                 raise HandlerError(SESSION_CLOSED, "session already closed")
             from kama_claude.core.bus.commands import SessionCompactResult
             from kama_claude.core.compact.compactor import Compactor
+
             provider = self._provider
             if provider is None and self._provider_factory is not None:
                 provider = self._provider_factory()
             if provider is None:
                 raise HandlerError(-32020, "provider not available for compaction")
             messages = self._store.read_messages(
-                sid, limit=self._compaction_config.tool_result_limit,
+                sid,
+                limit=self._compaction_config.tool_result_limit,
                 keep=self._compaction_config.tool_result_keep,
                 truncate=False,
             )
             session_dir = self._store.session_dir(sid)
             compactor = Compactor(
-                self._bus, session_dir, sid,
+                self._bus,
+                session_dir,
+                sid,
                 tool_result_limit=self._compaction_config.tool_result_limit,
                 tool_result_keep=self._compaction_config.tool_result_keep,
             )
             result = await compactor.compact_messages(messages, provider, focus=focus)
             if result is None:
                 raise HandlerError(-32021, "compaction failed or not beneficial")
-            self._store.write_compacted(sid, [
-                {"role": "user", "content": result.summary_text},
-                {"role": "assistant", "content": "Understood, I'll continue from this summary."},
-            ])
+            self._store.write_compacted(
+                sid,
+                [
+                    {"role": "user", "content": result.summary_text},
+                    {
+                        "role": "assistant",
+                        "content": "Understood, I'll continue from this summary.",
+                    },
+                ],
+            )
             session.updated_at = _now()
             self._store.write_meta(session)
             return SessionCompactResult(
                 summary_tokens=result.summary_tokens,
                 saved_tokens=max(0, result.original_token_estimate - result.summary_tokens),
             )
-
 
     # 读取指定 session 的完整 thread 历史
     async def get_history(self, sid: str) -> list[dict[str, Any]]:

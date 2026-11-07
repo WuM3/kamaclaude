@@ -1,14 +1,22 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from kama_claude.core.agents.loader import AgentProfile, AgentProfileLoader
-from kama_claude.core.bus.events import SubagentFinishedEvent, SubagentStartedEvent
+from kama_claude.core.bus.events import (
+    RunFinishedEvent,
+    RunStartedEvent,
+    SubagentFinishedEvent,
+    SubagentStartedEvent,
+)
+from kama_claude.core.compact.compactor import Compactor
+from kama_claude.core.config import CompactionConfig
 from kama_claude.core.context import ExecutionContext
 from kama_claude.core.events.bus import EventBus
 from kama_claude.core.events.writer import EventWriter
@@ -31,16 +39,18 @@ if TYPE_CHECKING:
     from kama_claude.core.permissions.manager import PermissionManager
 
 _profile_loader = AgentProfileLoader()
+logger = logging.getLogger(__name__)
 
 
+# 返回当前 UTC 时间，供父子事件与日志使用。
 def _now() -> str:
     return datetime.now(UTC).isoformat()
 
 
 class SpawnAgentParams(BaseModel):
     model_config = ConfigDict(extra="ignore")
-    description: str
-    prompt: str
+    description: str = Field(min_length=1)
+    prompt: str = Field(min_length=1)
     run_in_background: bool = False
     subagent_type: str = ""
 
@@ -93,6 +103,9 @@ class SpawnAgentTool(BaseTool):
         runs_dir: Path,
         session_id: str,
         depth: int = 0,
+        *,
+        compaction_config: CompactionConfig | None = None,
+        mcp_tools: list[BaseTool] | None = None,
     ) -> None:
         self._provider = provider
         self._parent_bus = parent_bus
@@ -103,6 +116,8 @@ class SpawnAgentTool(BaseTool):
         self._runs_dir = runs_dir
         self._session_id = session_id
         self._depth = depth
+        self._compaction = compaction_config or CompactionConfig()
+        self._mcp_tools = mcp_tools or []
 
     # 派生子 agent，前台时阻塞直到完成并返回结果，后台时立即返回 run_id
     async def invoke(self, params: dict[str, object]) -> ToolResult:
@@ -118,8 +133,16 @@ class SpawnAgentTool(BaseTool):
         profile: AgentProfile | None = None
         if p.subagent_type:
             profile = _profile_loader.load(p.subagent_type)
+            if profile is None:
+                return ToolResult(
+                    content=f"Unknown or invalid subagent profile: {p.subagent_type}",
+                    is_error=True,
+                    error_type="schema_error",
+                )
 
+        # 从父 Loop 的 invoke_tool → tool.invoke 进入此处，才真正为子任务创建新 Run。
         child_run_id = new_run_id()
+        # 子 messages 初始只有 p.prompt，角色 system 来自 profile；父历史没有自动复制过来。
         child_context = ExecutionContext(
             run_id=child_run_id,
             goal=p.prompt,
@@ -129,38 +152,36 @@ class SpawnAgentTool(BaseTool):
 
         child_bus = EventBus()
 
-        # 将子 bus 所有事件桥接到父 bus，TUI 据此渲染嵌套进度
-        async def _bridge(event: BaseModel) -> None:
-            await self._parent_bus.publish(event)
-
-        child_bus.subscribe(_bridge)
-
+        child_run_path = self._runs_dir / child_run_id
         child_registry = self._build_child_registry(child_bus, child_run_id, profile)
+        # 另建 Loop 管自己的 Context 和工具表；复用 Provider 不等于复用父 messages。
         child_loop = AgentLoop(
             self._provider,
             child_registry,
             child_bus,
             permission_manager=self._permission_manager,
             session_id=self._session_id,
+            permission_namespace=child_run_id,
+            compactor=Compactor(
+                child_bus,
+                child_run_path,
+                self._session_id,
+                tool_result_limit=self._compaction.tool_result_limit,
+                tool_result_keep=self._compaction.tool_result_keep,
+            ),
+            compact_threshold=self._compaction.auto_threshold,
+            tool_result_limit=self._compaction.tool_result_limit,
+            tool_result_keep=self._compaction.tool_result_keep,
         )
-
-        await self._parent_bus.publish(
-            SubagentStartedEvent(
-                run_id=child_run_id,
-                parent_run_id=self._parent_run_id,
-                description=p.description,
-                ts=_now(),
-            )
-        )
-
-        child_run_path = self._runs_dir / child_run_id
-        child_run_path.mkdir(parents=True, exist_ok=True)
 
         if p.run_in_background:
+            # 后台：把 _run_child 安排为独立 Task，先保存 Task/Context，再把启动编号交回父 Loop。
+            # 不等子任务最终文字，所以父模型可继续安排其他工作；之后需用 agent_result 取结果。
             task: asyncio.Task[None] = asyncio.create_task(
-                self._run_background(
-                    child_loop, child_context, child_bus, child_run_path, child_run_id
-                )
+                self._run_child(
+                    child_loop, child_context, child_bus, child_run_path, p.description
+                ),
+                name=f"subagent:{child_run_id}",
             )
             self._task_registry.register(child_run_id, task, child_context)
             return ToolResult(
@@ -170,52 +191,82 @@ class SpawnAgentTool(BaseTool):
                 )
             )
 
-        async with EventWriter(child_run_path / "events.jsonl") as writer:
-            writer.subscribe(child_bus)
-            await child_loop.run(child_context)
-
-        await self._parent_bus.publish(
-            SubagentFinishedEvent(
-                run_id=child_run_id,
-                parent_run_id=self._parent_run_id,
-                status=child_context.status,
-                ts=_now(),
-            )
+        # 前台：这次 spawn_agent 必须等子任务完成，才能给父 Loop 的 result 返回最终文字。
+        # 等待只挂起当前调用；事件循环仍可处理子进度、网络响应和 TUI 审批。
+        await self._run_child(
+            child_loop,
+            child_context,
+            child_bus,
+            child_run_path,
+            p.description,
         )
+        # 取子 Context 的业务结果并包装成 ToolResult，沿 invoke_tool 返回到父 Loop 的 result 变量。
+        return _context_result(child_context)
 
-        if child_context.status == "success":
-            return ToolResult(
-                content=child_context.result or "Subagent completed with no text output."
-            )
-        return ToolResult(
-            content=(
-                child_context.result
-                or f"Subagent failed (status={child_context.status}, reason={child_context.reason})"
-            ),
-            is_error=True,
-            error_type="runtime_error",
-        )
-
-    # 后台任务协程：写事件文件，运行 loop，发布完成事件
-    async def _run_background(
+    # 为前台和后台子任务统一写日志、桥接事件，并在失败或取消时发布结束事件。
+    async def _run_child(
         self,
         loop: AgentLoop,
         context: ExecutionContext,
         bus: EventBus,
         run_path: Path,
-        run_id: str,
+        description: str,
     ) -> None:
-        async with EventWriter(run_path / "events.jsonl") as writer:
-            writer.subscribe(bus)
-            await loop.run(context)
-        await self._parent_bus.publish(
-            SubagentFinishedEvent(
-                run_id=run_id,
-                parent_run_id=self._parent_run_id,
-                status=context.status,
-                ts=_now(),
-            )
-        )
+        # 先桥接再落盘，日志与 IPC 使用最外层总线分配的同一序号。
+        async def bridge(event: BaseModel) -> None:
+            await self._parent_bus.publish(event)
+
+        bus.subscribe(bridge)
+        try:
+            async with EventWriter(run_path / "events.jsonl", run_id=context.run_id) as writer:
+                writer.subscribe(bus)
+                await bus.publish(
+                    SubagentStartedEvent(
+                        run_id=context.run_id,
+                        parent_run_id=self._parent_run_id,
+                        description=description,
+                        ts=_now(),
+                    )
+                )
+                await bus.publish(
+                    RunStartedEvent(
+                        run_id=context.run_id,
+                        goal=context.goal,
+                        ts=_now(),
+                    )
+                )
+                try:
+                    # 参数名在这里变成 loop/context，但实参仍是上面传入的 child_loop/child_context。
+                    # 子循环结束后先回到本方法收尾，再回 invoke；不会直接跳到父 Runner 的 await 后面。
+                    await loop.run(context)
+                except asyncio.CancelledError:
+                    context.mark_failed("cancelled")
+                    raise
+                except Exception:
+                    logger.exception("Subagent %s failed", context.run_id)
+                    context.mark_failed("runtime_error")
+                finally:
+                    if not context.is_done():
+                        context.mark_failed("runtime_error")
+                    await bus.publish(
+                        RunFinishedEvent(
+                            run_id=context.run_id,
+                            status=context.status,
+                            reason=context.reason,
+                            steps=context.step,
+                            ts=_now(),
+                        )
+                    )
+                    await bus.publish(
+                        SubagentFinishedEvent(
+                            run_id=context.run_id,
+                            parent_run_id=self._parent_run_id,
+                            status=context.status,
+                            ts=_now(),
+                        )
+                    )
+        finally:
+            bus.unsubscribe(bridge)
 
     # 构造子 registry；基于角色配置过滤工具，深度允许时注册嵌套 SpawnAgentTool
     def _build_child_registry(
@@ -230,6 +281,7 @@ class SpawnAgentTool(BaseTool):
             set(profile.allowed_tools) if profile and profile.allowed_tools else None
         )
 
+        # 子注册表按角色过滤，隐藏的工具即使被模型猜中名字也无法执行。
         def _allowed(name: str) -> bool:
             return allowed is None or name in allowed
 
@@ -243,6 +295,9 @@ class SpawnAgentTool(BaseTool):
         for t in _all_tools:
             if _allowed(t.name):
                 registry.register(t)
+        for mcp_tool in self._mcp_tools:
+            if _allowed(mcp_tool.name):
+                registry.register(mcp_tool)
 
         child_task_manager = TaskManager(self._runs_dir / child_run_id / ".tasks")
         for t in [
@@ -265,6 +320,8 @@ class SpawnAgentTool(BaseTool):
                 runs_dir=self._runs_dir,
                 session_id=self._session_id,
                 depth=self._depth + 1,
+                compaction_config=self._compaction,
+                mcp_tools=self._mcp_tools,
             )
             if _allowed("spawn_agent"):
                 registry.register(nested)
@@ -276,6 +333,18 @@ class SpawnAgentTool(BaseTool):
 
 class AgentResultParams(BaseModel):
     run_id: str
+
+
+# 前台返回与后台查询共用业务状态判断，避免协程正常退出掩盖模型失败。
+def _context_result(context: ExecutionContext) -> ToolResult:
+    if context.status == "success":
+        return ToolResult(content=context.result or "Subagent completed with no text result.")
+    return ToolResult(
+        content=context.result
+        or (f"Subagent failed (status={context.status}, reason={context.reason})"),
+        is_error=True,
+        error_type="runtime_error",
+    )
 
 
 # 查询后台 subagent 的执行状态和最终结果
@@ -312,6 +381,7 @@ class AgentResultTool(BaseTool):
                 error_type="runtime_error",
             )
         task, context = entry
+        # 此处 context 是注册表保存的子 Context；查询只看当前状态，不会 await 到任务完成。
         if not task.done():
             return ToolResult(content="still running")
         if task.cancelled():
@@ -325,4 +395,4 @@ class AgentResultTool(BaseTool):
                 is_error=True,
                 error_type="runtime_error",
             )
-        return ToolResult(content=context.result or "Subagent completed with no text result.")
+        return _context_result(context)

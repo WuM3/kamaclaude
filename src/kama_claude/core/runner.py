@@ -79,7 +79,7 @@ class AgentRunner:
         self._mcp_manager = mcp_manager
         self._task_registry = BackgroundTaskRegistry()
 
-    # 注册八种内置工具；同一次运行的任务工具共享 TaskManager
+    # 注册内置、子 Agent 和 MCP 工具，同一次运行共享任务卡管理器和白名单。
     def _build_registry(
         self,
         task_manager: TaskManager,
@@ -122,6 +122,7 @@ class AgentRunner:
         if provider is not None and bus is not None and run_id is not None:
             runs_dir = child_runs_dir or self._runs_dir
             if _ok("spawn_agent"):
+                # 保存“创建子任务的工具”到 registry；此刻没有子 Run，模型调用它的 invoke 才创建。
                 registry.register(
                     SpawnAgentTool(
                         provider=provider,
@@ -133,6 +134,10 @@ class AgentRunner:
                         runs_dir=runs_dir,
                         session_id=session_id,
                         depth=0,
+                        compaction_config=self._config.compaction,
+                        mcp_tools=list(self._mcp_manager.get_tools())
+                        if self._mcp_manager is not None
+                        else None,
                     )
                 )
             if _ok("agent_result"):
@@ -153,6 +158,9 @@ class AgentRunner:
         store: SessionStore | None = None,
         system_prompt_override: str | None = None,
         tool_whitelist: list[str] | None = None,
+        background_tasks: BackgroundTaskRegistry | None = None,
+        skill_name: str | None = None,
+        skill_arguments: str = "",
     ) -> RunOutcome:
         # 本方法负责把完整上下文整理成运行结果；读历史、准备工具都在下面的 run() 中。
         context = await self.run(
@@ -162,6 +170,9 @@ class AgentRunner:
             store=store,
             system_prompt_override=system_prompt_override,
             tool_whitelist=tool_whitelist,
+            background_tasks=background_tasks,
+            skill_name=skill_name,
+            skill_arguments=skill_arguments,
         )
         return RunOutcome(status=context.status, result=context.result, reason=context.reason)
 
@@ -175,9 +186,13 @@ class AgentRunner:
         store: SessionStore | None = None,
         system_prompt_override: str | None = None,
         tool_whitelist: list[str] | None = None,
+        background_tasks: BackgroundTaskRegistry | None = None,
+        skill_name: str | None = None,
+        skill_arguments: str = "",
     ) -> ExecutionContext:
         if (session is None) != (store is None):
             raise ValueError("session and store must be supplied together")
+        self._task_registry = background_tasks or BackgroundTaskRegistry()
         run_id = run_id or new_run_id()
         if session is not None and store is not None:
             run_path = store.runs_dir(session.id) / run_id
@@ -199,6 +214,8 @@ class AgentRunner:
         for h in self._extra_handlers:
             bus.subscribe(h)
 
+        # 本例是父 Context：messages 来自会话历史，system 的协调者说明来自展开后的 Skill。
+        # 子 Context 会稍后在 SpawnAgentTool.invoke 内另建，不会把这个父对象改成子对象。
         context = ExecutionContext(
             run_id=run_id,
             goal=goal,
@@ -222,6 +239,18 @@ class AgentRunner:
         async with EventWriter(run_path / "events.jsonl", run_id=run_id) as writer:
             writer.subscribe(bus)
             await bus.publish(RunStartedEvent(run_id=run_id, goal=goal, ts=_now()))
+            if skill_name is not None:
+                from kama_claude.core.bus.events import SkillInvokedEvent
+
+                # 通知 Writer/Broadcaster 等“本轮用了哪个 Skill”；模板早已展开，此事件不启动子任务。
+                await bus.publish(
+                    SkillInvokedEvent(
+                        skill_name=skill_name,
+                        arguments=skill_arguments,
+                        run_id=run_id,
+                        ts=_now(),
+                    )
+                )
 
             cancelled = False
             try:
@@ -237,6 +266,7 @@ class AgentRunner:
                 # 创建本次 Run 的任务管理器，再交给 _build_registry 中的任务工具。
                 # 例如 run_path=runs/r1，则任务卡由它保存到 runs/r1/.tasks/。
                 # 接着把登记好工具的 registry 交给 Loop，后面才能按名字取回工具对象。
+                # /orchestrate 的五个工具名在这里过滤候选对象，成为父模型可见的工具清单。
                 registry = self._build_registry(
                     # 任务卡仍按 Run 保存，每轮新建管理器；跨轮共享的是消息和 notes。
                     TaskManager(run_path / ".tasks"),
@@ -273,10 +303,13 @@ class AgentRunner:
                 )
                 # 把注册表交给 AgentLoop，后续每轮按工具名称取出已有对象调用。
 
+                # 这是父 Loop 接收父 Context；中途子任务结束只会回到父 Loop 的 invoke_tool 等待点。
+                # 要等父模型最终答复、父 Loop 结束，Runner 才从本行继续执行收尾。
                 await loop.run(context)
 
             except asyncio.CancelledError:
                 cancelled = True
+                await self._task_registry.cancel_all()
                 if not context.is_done():
                     context.mark_failed("cancelled")
             except SystemExit as exc:
@@ -295,6 +328,9 @@ class AgentRunner:
                         ts=_now(),
                     )
                 )
+                if background_tasks is None:
+                    # 独立 Runner 没有会话托管后台任务，退出前必须收走它们。
+                    await self._task_registry.cancel_all()
 
         if cancelled:
             raise asyncio.CancelledError()

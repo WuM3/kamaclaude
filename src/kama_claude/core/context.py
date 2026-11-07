@@ -51,6 +51,8 @@ class ExecutionContext:
     def add_tool_result(
         self, tool_use_id: str, content: str, is_error: bool = False
     ) -> None:
+        # 谁的 Context 调用本方法，就追加到谁的 messages；不会根据 content 来自子任务而改写目标。
+        # 例如父 Context 收到 planner 最终文字，self 仍是父对象，只把这段文字作为工具结果保存。
         # API 要求工具结果放在 user 消息里；这里的 user 不是用户又在终端输入了一次。
         block: dict[str, Any] = {
             "type": "tool_result",

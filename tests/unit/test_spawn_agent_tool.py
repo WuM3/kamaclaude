@@ -189,3 +189,14 @@ async def test_foreground_publishes_started_event(tmp_path: Path) -> None:
     assert len(started) == 1
     assert started[0].parent_run_id == "parent-run-01"
     assert started[0].description == "test task"
+
+
+@pytest.mark.parametrize("role", ["nonexistent-role", "../executor"])
+# 功能：未知角色和路径形态角色明确失败，不能退回拥有全部工具的默认 Agent。
+# 设计：检查错误结果并断言 Provider 从未调用，排除先执行后才提示配置无效的实现。
+async def test_invalid_profile_does_not_fall_back(tmp_path: Path, role: str) -> None:
+    provider = _make_provider()
+    tool, _, _ = _make_tool(tmp_path, provider)
+    result = await tool.invoke({"description": "配置验证", "prompt": "不要执行", "subagent_type": role})
+    assert result.is_error and result.error_type == "schema_error"
+    provider.chat.assert_not_called()

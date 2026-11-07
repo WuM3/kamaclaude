@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 
@@ -16,10 +16,15 @@ class Skill:
 _FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n", re.DOTALL)
 
 
+# 命令名只对应搜索目录内的一个名称，不能用路径穿越读取其他 Markdown。
+def _valid_name(name: str) -> bool:
+    return bool(name) and all(c.isalnum() or c in "_-" for c in name)
+
+
 # 解析 Markdown skill 文件，提取 frontmatter 和正文 system prompt
 def _parse_skill_file(path: Path) -> Skill:
-    text = path.read_text(encoding="utf-8")
-    name = path.stem
+    text = path.read_text(encoding="utf-8-sig")
+    name = path.parent.name if path.name == "SKILL.md" else path.stem
     description = ""
     allowed_tools: list[str] = []
     body = text
@@ -30,9 +35,12 @@ def _parse_skill_file(path: Path) -> Skill:
         body = text[m.end() :]
         lines = front.splitlines()
         i = 0
+        in_tools = False
         while i < len(lines):
             line = lines[i]
             stripped = line.strip()
+            if stripped and not line[0].isspace() and not stripped.startswith("-"):
+                in_tools = False
             if stripped.startswith("name:"):
                 name = stripped[len("name:") :].strip().strip('"').strip("'")
             elif stripped.startswith("description:"):
@@ -52,10 +60,20 @@ def _parse_skill_file(path: Path) -> Skill:
                 else:
                     description = val
             elif stripped.startswith("allowed_tools:"):
-                pass
-            elif stripped.startswith("- "):
-                allowed_tools.append(stripped[2:].strip())
+                in_tools = True
+                value = stripped[len("allowed_tools:") :].strip()
+                if value:
+                    if not value.startswith("[") or not value.endswith("]"):
+                        raise ValueError("allowed_tools must be a list")
+                    allowed_tools.extend(
+                        tool.strip().strip("\"'") for tool in value[1:-1].split(",") if tool.strip()
+                    )
+            elif in_tools and stripped.startswith("- "):
+                allowed_tools.append(stripped[2:].strip().strip("\"'"))
             i += 1
+
+    if not all(re.fullmatch(r"[\w.-]+", tool) for tool in allowed_tools):
+        raise ValueError("allowed_tools contains an invalid tool name")
 
     return Skill(
         name=name,
@@ -71,11 +89,13 @@ class SkillLoader:
 
     # 按优先级查找 skill 文件；未找到返回 None
     def resolve(self, name: str) -> Skill | None:
+        if not _valid_name(name):
+            return None
         for path in self._search_paths(name):
-            if path.exists():
+            if path.is_file():
                 try:
-                    return _parse_skill_file(path)
-                except Exception:
+                    return replace(_parse_skill_file(path), name=name)
+                except (OSError, ValueError):
                     return None
         return None
 
@@ -102,33 +122,17 @@ class SkillLoader:
         ]:
             if d.exists():
                 for f in sorted(d.glob("*.md")):
-                    seen[f.stem] = None
+                    if _valid_name(f.stem):
+                        seen[f.stem] = None
                 for f in sorted(d.glob("*/SKILL.md")):
-                    seen[f.parent.name] = None
+                    if _valid_name(f.parent.name):
+                        seen[f.parent.name] = None
         return list(seen)
 
     # 列出所有可用 Skill 对象（含描述），项目本地覆盖同名内建
     def list_all_skills(self) -> list[Skill]:
-        seen: dict[str, Skill] = {}
-        for d in [
-            self._BUILTIN_DIR,
-            Path("~/.kama/skills").expanduser(),
-            Path(".kama/skills"),
-        ]:
-            if d.exists():
-                for f in sorted(d.glob("*.md")):
-                    try:
-                        skill = _parse_skill_file(f)
-                        seen[skill.name] = skill
-                    except Exception:
-                        pass
-                for f in sorted(d.glob("*/SKILL.md")):
-                    try:
-                        skill = _parse_skill_file(f)
-                        seen[skill.name] = skill
-                    except Exception:
-                        pass
-        return list(seen.values())
+        # 与真正执行命令共用 resolve，补全显示的来源、优先级与工具范围才一致。
+        return [skill for name in self.list_all() if (skill := self.resolve(name)) is not None]
 
     # 将 $ARGUMENTS 替换为用户传入的参数字符串
     def render_prompt(self, skill: Skill, arguments: str) -> str:
