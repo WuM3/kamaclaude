@@ -16,6 +16,7 @@ import pytest
 # 为每个测试隔离权限策略文件，避免读取或改写用户的真实审批决定
 def isolated_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("KAMA_POLICY_FILE", str(tmp_path / "policy.toml"))
+    monkeypatch.setenv("KAMA_GLOBAL_CONTEXT_FILE", str(tmp_path / "global-context.md"))
 
 
 @pytest.fixture

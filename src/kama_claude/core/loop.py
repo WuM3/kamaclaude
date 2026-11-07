@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from kama_claude.core.bus.events import StepFinishedEvent, StepStartedEvent
+from kama_claude.core.compact.budget import truncate_tool_results
 from kama_claude.core.context import ExecutionContext
 from kama_claude.core.events.bus import EventBus
 from kama_claude.core.llm.base import DEFAULT_SYSTEM_PROMPT, LLMProvider
@@ -37,6 +38,8 @@ class AgentLoop:
         session_id: str = "",
         compactor: Compactor | None = None,
         compact_threshold: float = 0.0,
+        tool_result_limit: int = 8_000,
+        tool_result_keep: int = 4_000,
     ) -> None:
         self._provider = provider
         self._registry = registry
@@ -46,6 +49,8 @@ class AgentLoop:
         self._session_id = session_id
         self._compactor = compactor
         self._compact_threshold = compact_threshold
+        self._tool_result_limit = tool_result_limit
+        self._tool_result_keep = tool_result_keep
 
     # 在消息形成时写入会话；没有 Session 的 Runner 没有此回调。
     def _persist_messages(self, messages: list[dict[str, Any]]) -> None:
@@ -68,7 +73,10 @@ class AgentLoop:
                     # _provider 来自 Runner：默认是真实 AnthropicProvider，启用 Trace 时
                     # 外层是 TracingProvider，它再调用内部的真实 Provider。接口名不等于实现名。
                     response = await self._provider.chat(
-                        messages=context.messages,
+                        messages=truncate_tool_results(
+                            context.messages, limit=self._tool_result_limit,
+                            keep=self._tool_result_keep,
+                        ),
                         # 发给模型的是工具的名字、说明和参数格式，Python 工具对象留在 Core。
                         tool_schemas=self._registry.tool_schemas(),
                         bus=self._bus,

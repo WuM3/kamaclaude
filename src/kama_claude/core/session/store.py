@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import shutil
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -84,7 +87,9 @@ class SessionStore:
             )
 
     # 读取完整 thread 并返回可直接传给 Anthropic 的 messages
-    def read_messages(self, sid: str) -> list[dict[str, Any]]:
+    def read_messages(
+        self, sid: str, *, limit: int = 8_000, keep: int = 4_000, truncate: bool = True,
+    ) -> list[dict[str, Any]]:
         path = self.session_dir(sid) / "thread.jsonl"
         if not path.exists():
             return []
@@ -121,7 +126,8 @@ class SessionStore:
 
         from kama_claude.core.compact.budget import truncate_tool_results
 
-        return truncate_tool_results(self._trim_orphan_tool_use(messages))
+        clean = self._trim_orphan_tool_use(messages)
+        return truncate_tool_results(clean, limit=limit, keep=keep) if truncate else clean
 
     # 工具调用与紧随其后的整批结果原子恢复；不完整交互保留在磁盘，不发给模型。
     def _trim_orphan_tool_use(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -175,15 +181,26 @@ class SessionStore:
 
     # 备份原始 thread 后写入摘要消息对
     def write_compacted(self, sid: str, messages: list[dict[str, Any]]) -> None:
-        path = self.session_dir(sid) / "thread.jsonl"
-        ts_str = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
-        bak = self.session_dir(sid) / f"thread_{ts_str}.jsonl.bak"
-        if path.exists():
-            path.rename(bak)
-        with path.open("w", encoding="utf-8") as f:
-            for msg in messages:
-                row: dict[str, Any] = {"ts": _now(), "role": msg["role"], "content": msg["content"]}
-                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        directory = self.session_dir(sid)
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / "thread.jsonl"
+        stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S_%f") + "_" + uuid.uuid4().hex[:8]
+        temporary = directory / f".thread_{stamp}.tmp"
+        backup = directory / f"thread_{stamp}.jsonl.bak"
+        payload = "".join(
+            json.dumps({"ts": _now(), "role": msg["role"], "content": msg["content"]},
+                       ensure_ascii=False) + "\n" for msg in messages
+        ).encode("utf-8")
+        try:
+            with temporary.open("xb") as file:
+                file.write(payload)
+                file.flush()
+                os.fsync(file.fileno())
+            if path.exists():
+                shutil.copyfile(path, backup)
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
     # 读取 notes.md 全文，文件不存在时返回空字符串

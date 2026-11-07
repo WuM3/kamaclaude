@@ -1448,6 +1448,60 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 }
 ```
 
+### LlmStreamResetEvent
+
+| Field | Type | Required |
+|---|---|---|
+| `seq` | `integer` | no |
+| `type` | `string` | no |
+| `run_id` | `string` | yes |
+| `step` | `integer` | yes |
+| `attempt` | `integer` | yes |
+| `ts` | `string` | yes |
+
+```json
+{
+  "additionalProperties": false,
+  "properties": {
+    "seq": {
+      "default": 0,
+      "title": "Seq",
+      "type": "integer"
+    },
+    "type": {
+      "const": "llm.stream_reset",
+      "default": "llm.stream_reset",
+      "title": "Type",
+      "type": "string"
+    },
+    "run_id": {
+      "title": "Run Id",
+      "type": "string"
+    },
+    "step": {
+      "title": "Step",
+      "type": "integer"
+    },
+    "attempt": {
+      "title": "Attempt",
+      "type": "integer"
+    },
+    "ts": {
+      "title": "Ts",
+      "type": "string"
+    }
+  },
+  "required": [
+    "run_id",
+    "step",
+    "attempt",
+    "ts"
+  ],
+  "title": "LlmStreamResetEvent",
+  "type": "object"
+}
+```
+
 ### LlmUsageEvent
 
 | Field | Type | Required |

@@ -38,6 +38,10 @@ class StdoutPrinter:
             print(event.get("token", ""), end="", flush=True)
             self._inline = True
 
+        elif t == "llm.stream_reset":
+            self._ensure_newline()
+            print(f"[stream] restarting response (attempt {event.get('attempt')})")
+
         elif t == "tool.call_started":
             self._ensure_newline()
             params_str = json.dumps(event.get("params", {}), ensure_ascii=False)
@@ -96,7 +100,8 @@ async def _run_async(goal: str, config: KamaConfig) -> int:
         loop_task = asyncio.create_task(client.run_event_loop())
         await client.send_command(
             "event.subscribe",
-            {"topics": ["run.*", "step.*", "tool.*", "llm.token", "llm.usage"], "scope": "global"},
+            {"topics": ["run.*", "step.*", "tool.*", "llm.token", "llm.usage", "llm.stream_reset"],
+             "scope": "global"},
         )
         result = await client.send_command("agent.run", {"goal": goal})
         run_id = result["run_id"]

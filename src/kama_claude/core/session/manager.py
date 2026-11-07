@@ -14,6 +14,7 @@ from kama_claude.core.bus.events import (
     SessionResumedEvent,
     SessionWaitingForInputEvent,
 )
+from kama_claude.core.config import CompactionConfig
 from kama_claude.core.events.bus import EventBus
 from kama_claude.core.runs import new_run_id
 from kama_claude.core.session.model import Session, SessionMode, SessionStatus
@@ -44,12 +45,14 @@ class SessionManager:
         provider: LLMProvider | None = None,
         *,
         provider_factory: Callable[[], LLMProvider] | None = None,
+        compaction_config: CompactionConfig | None = None,
     ) -> None:
         self._store = store
         self._runner_factory = runner_factory
         self._bus = bus
         self._provider = provider
         self._provider_factory = provider_factory
+        self._compaction_config = compaction_config or CompactionConfig()
         # 两张表都只存在于当前 Core 的内存；S4 启动时不会从 meta.json 重建旧会话。
         self._sessions: dict[str, Session] = {}
         self._locks: dict[str, asyncio.Lock] = {}
@@ -165,9 +168,17 @@ class SessionManager:
                 provider = self._provider_factory()
             if provider is None:
                 raise HandlerError(-32020, "provider not available for compaction")
-            messages = self._store.read_messages(sid)
+            messages = self._store.read_messages(
+                sid, limit=self._compaction_config.tool_result_limit,
+                keep=self._compaction_config.tool_result_keep,
+                truncate=False,
+            )
             session_dir = self._store.session_dir(sid)
-            compactor = Compactor(self._bus, session_dir, sid)
+            compactor = Compactor(
+                self._bus, session_dir, sid,
+                tool_result_limit=self._compaction_config.tool_result_limit,
+                tool_result_keep=self._compaction_config.tool_result_keep,
+            )
             result = await compactor.compact_messages(messages, provider, focus=focus)
             if result is None:
                 raise HandlerError(-32021, "compaction failed or not beneficial")
@@ -175,6 +186,8 @@ class SessionManager:
                 {"role": "user", "content": result.summary_text},
                 {"role": "assistant", "content": "Understood, I'll continue from this summary."},
             ])
+            session.updated_at = _now()
+            self._store.write_meta(session)
             return SessionCompactResult(
                 summary_tokens=result.summary_tokens,
                 saved_tokens=max(0, result.original_token_estimate - result.summary_tokens),

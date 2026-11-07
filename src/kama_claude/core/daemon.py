@@ -89,6 +89,7 @@ class CoreApp:
             self._sessions = SessionManager(
                 SessionStore(self._sessions_root), runner_factory=self._new_runner, bus=self._bus,
                 provider_factory=self._new_compact_provider,
+                compaction_config=self._config.compaction if self._config is not None else None,
             )
         return self._sessions
 

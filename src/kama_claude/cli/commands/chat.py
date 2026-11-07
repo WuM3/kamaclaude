@@ -40,6 +40,9 @@ class ChatPrinter:
         if t == "llm.token":
             print(event.get("token", ""), end="", flush=True)
             self._inline = True
+        elif t == "llm.stream_reset":
+            self._ensure_newline()
+            print(f"[stream] restarting response (attempt {event.get('attempt')})")
         elif t == "tool.call_started":
             self._ensure_newline()
             print(f"[tool] {event.get('tool_name', '')}")
@@ -125,7 +128,9 @@ async def _chat_async(config: KamaConfig) -> int:
         await client.send_command(
             "event.subscribe",
             {
-                "topics": ["session.*", "run.*", "tool.*", "llm.token", "permission.*"],
+                "topics": [
+                    "session.*", "run.*", "tool.*", "llm.token", "llm.stream_reset", "permission.*",
+                ],
                 "scope": "global",
             },
         )

@@ -86,6 +86,8 @@ def get_config() -> KamaConfig:
         _apply_toml(config, data)
 
     _apply_env(config)
+    if config.compaction.tool_result_keep > config.compaction.tool_result_limit:
+        raise SystemExit("compaction.tool_result_keep must be <= tool_result_limit")
     return config
 
 
@@ -215,17 +217,17 @@ def _apply_toml(config: KamaConfig, data: dict[str, Any]) -> None:
             raise SystemExit(f"Unknown [compaction] keys: {', '.join(sorted(unknown_comp))}")
         if "auto_threshold" in comp:
             val = comp["auto_threshold"]
-            if not isinstance(val, (int, float)) or not (0.0 <= val <= 1.0):
+            if type(val) not in (int, float) or not (0.0 <= val <= 1.0):
                 raise SystemExit("Config error: compaction.auto_threshold must be between 0 and 1")
             config.compaction.auto_threshold = float(val)
         if "tool_result_limit" in comp:
             val = comp["tool_result_limit"]
-            if not isinstance(val, int) or val <= 0:
+            if type(val) is not int or val <= 0:
                 raise SystemExit("compaction.tool_result_limit must be positive")
             config.compaction.tool_result_limit = val
         if "tool_result_keep" in comp:
             val = comp["tool_result_keep"]
-            if not isinstance(val, int) or val <= 0:
+            if type(val) is not int or val <= 0:
                 raise SystemExit("compaction.tool_result_keep must be positive")
             config.compaction.tool_result_keep = val
 

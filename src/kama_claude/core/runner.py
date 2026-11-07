@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
@@ -119,7 +120,11 @@ class AgentRunner:
             run_path = store.runs_dir(session.id) / run_id
             # Manager 已先写入本轮 user 消息，所以 history 含“旧记录 + 当前这条问题”。
             # 这里不要再把 goal 追加一次。notes 是本轮开始时的快照，下一轮才重新读文件。
-            history = store.read_messages(session.id)
+            history = store.read_messages(
+                session.id, limit=self._config.compaction.tool_result_limit,
+                keep=self._config.compaction.tool_result_keep,
+                truncate=False,
+            )
             notes = store.read_notes(session.id)
         else:
             run_path = self._runs_dir / run_id
@@ -136,7 +141,9 @@ class AgentRunner:
             max_steps=self._config.agent.max_steps,
             prefill_messages=history,
             session_notes=notes,
-            global_context=load_context_file(Path("~/.kama/context.md").expanduser()),
+            global_context=load_context_file(Path(
+                os.environ.get("KAMA_GLOBAL_CONTEXT_FILE", "~/.kama/context.md")
+            ).expanduser()),
             project_context=load_context_file(Path(".kama/context.md")),
         )
         on_messages = (
@@ -177,8 +184,12 @@ class AgentRunner:
                         bus, store.session_dir(session.id)
                         if session is not None and store is not None else run_path,
                         session.id if session is not None else "",
+                        tool_result_limit=self._config.compaction.tool_result_limit,
+                        tool_result_keep=self._config.compaction.tool_result_keep,
                     ),
                     compact_threshold=self._config.compaction.auto_threshold,
+                    tool_result_limit=self._config.compaction.tool_result_limit,
+                    tool_result_keep=self._config.compaction.tool_result_keep,
                 )
                 # 把注册表交给 AgentLoop，后续每轮按工具名称取出已有对象调用。
 

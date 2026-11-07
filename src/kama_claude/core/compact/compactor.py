@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from kama_claude.core.bus.events import ContextCompactedEvent
+from kama_claude.core.compact.budget import truncate_tool_results
 from kama_claude.core.events.bus import EventBus
 
 if TYPE_CHECKING:
@@ -47,7 +48,7 @@ Be concise. Omit reasoning steps and intermediate attempts. Keep conclusions.\
 
 # 返回当前 UTC 时间的简短时间戳字符串（用于文件名）
 def _ts_compact() -> str:
-    return datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
+    return datetime.now(UTC).strftime("%Y%m%d_%H%M%S_%f")
 
 
 # 返回当前 UTC 时间的 ISO 8601 字符串
@@ -64,10 +65,15 @@ class CompactionResult:
 
 class Compactor:
     # 初始化压缩器，绑定事件总线、session 目录和 session ID
-    def __init__(self, bus: EventBus, session_dir: Path, session_id: str) -> None:
+    def __init__(
+        self, bus: EventBus, session_dir: Path, session_id: str, *,
+        tool_result_limit: int = 8_000, tool_result_keep: int = 4_000,
+    ) -> None:
         self._bus = bus
         self._session_dir = session_dir
         self._session_id = session_id
+        self._tool_result_limit = tool_result_limit
+        self._tool_result_keep = tool_result_keep
 
     # 压缩 ExecutionContext.messages，就地替换消息列表并写 summary 文件
     async def compact(
@@ -114,7 +120,9 @@ class Compactor:
             len(str(m.get("content", ""))) for m in messages
         ) // 4  # 粗略 token 估算（字符数 / 4）
 
-        history_text = _messages_to_text(messages)
+        history_text = _messages_to_text(truncate_tool_results(
+            messages, limit=self._tool_result_limit, keep=self._tool_result_keep,
+        ))
         prompt = _COMPACT_PROMPT
         if focus.strip():
             prompt += f"\n\nIMPORTANT: Pay special attention to: {focus.strip()}"
@@ -138,8 +146,14 @@ class Compactor:
             return None
 
         summary_text = response.text.strip()
-        if not summary_text:
-            logger.warning("compactor: LLM returned empty summary, skipping compaction")
+        if not summary_text or response.stop_reason != "end_turn" or response.tool_calls:
+            logger.warning("compactor: incomplete or empty summary, skipping compaction")
+            return None
+        if len(_messages_to_text([
+            {"role": "user", "content": summary_text},
+            {"role": "assistant", "content": "Understood, I'll continue from this summary."},
+        ])) >= len(history_text):
+            logger.info("compactor: summary is not shorter, preserving history")
             return None
 
         summary_tokens = response.usage.output_tokens if response.usage else len(summary_text) // 4

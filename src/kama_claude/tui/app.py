@@ -8,7 +8,7 @@ from typing import Any
 from rich.markdown import Markdown
 from rich.markup import escape
 from textual import events
-from textual.app import App, ComposeResult
+from textual.app import App, ComposeResult, ScreenStackError
 from textual.binding import Binding
 from textual.containers import VerticalScroll
 from textual.css.query import NoMatches
@@ -59,6 +59,12 @@ class LLMStreamBlock(Static):
     def append_token(self, token: str) -> None:
         self._text += token
         self.update(self._text)
+
+    # 断流后原地清空本次回复，让重试结果完整显示且不与失败片段拼接
+    def reset_stream(self) -> None:
+        self._text = ""
+        self._finished = False
+        self.update("")
 
     # 回复完成后统一解析 Markdown，多次结束事件不会重复渲染
     def finish(self) -> None:
@@ -393,6 +399,8 @@ class KamaTuiApp(App[None]):
         self._active_run_id: str | None = None
         self._busy = False
         self._last_context_pct = 0.0
+        self._compacting = False
+        self._compact_task: asyncio.Task[None] | None = None
         self._send_task: asyncio.Task[None] | None = None
 
     # 创建连接状态、终端滚动区和目标输入框
@@ -412,14 +420,14 @@ class KamaTuiApp(App[None]):
     def _prompt(self) -> ChatTextArea | None:
         try:
             return self.query_one("#prompt", ChatTextArea)
-        except NoMatches:
+        except (NoMatches, ScreenStackError):
             return None
 
     # 按当前连接、会话和运行状态刷新标题
     def _update_header(self, state: str) -> None:
         try:
             header = self.query_one("#header", Label)
-        except NoMatches:
+        except (NoMatches, ScreenStackError):
             return
         session = escape(self._session_id or "")
         header.update(
@@ -431,7 +439,7 @@ class KamaTuiApp(App[None]):
         prompt = self._prompt()
         if prompt is not None and prompt.is_attached:
             prompt.disabled = (
-                self._client is None or self._busy or self._session_closed
+                self._client is None or self._busy or self._session_closed or self._compacting
                 or bool(self._pending_permission_blocks)
             )
             prompt.read_only = prompt.disabled
@@ -439,6 +447,7 @@ class KamaTuiApp(App[None]):
                 "session closed" if self._session_closed
                 else "disconnected, retrying..." if self._client is None
                 else "permission required" if self._pending_permission_blocks
+                else "compacting context..." if self._compacting
                 else "agent is working..." if self._busy
                 else "输入消息 — Enter 发送，Shift/Alt+Enter 换行，Ctrl+Q 退出"
             )
@@ -446,7 +455,7 @@ class KamaTuiApp(App[None]):
                 prompt.focus()
         self._update_header(
             "closed" if self._session_closed else "disconnected" if self._client is None
-            else "running" if self._busy else "ready"
+            else "compacting" if self._compacting else "running" if self._busy else "ready"
         )
 
     # 审批控件失去焦点时仍支持快捷键，其他按键继续交给原界面处理
@@ -503,6 +512,7 @@ class KamaTuiApp(App[None]):
 
     # 生成窗口水位显示条
     def _render_ctx_bar(self, pct: float) -> str:
+        pct = min(1.0, max(0.0, pct))
         filled = int(pct * 20)
         bar = "█" * filled + "░" * (20 - filled)
         label = f"ctx:{pct * 100:.1f}%"
@@ -516,14 +526,12 @@ class KamaTuiApp(App[None]):
 
 
     # 手动压缩当前会话并显示结果
-    async def _do_compact(self) -> None:
-        if self._client is None or self._session_id is None:
-            return
+    async def _do_compact(self, client: SocketClient, session_id: str) -> None:
         self._append(Static("[dim]⚡ compacting context...[/dim]", classes="log-line"))
         try:
-            result = await self._client.send_command(
+            result = await client.send_command(
                 "session.compact",
-                {"session_id": self._session_id, "focus": ""},
+                {"session_id": session_id, "focus": ""},
             )
             summary_tokens = result.get("summary_tokens", 0)
             saved_tokens = result.get("saved_tokens", 0)
@@ -533,8 +541,11 @@ class KamaTuiApp(App[None]):
                 f"  [dim]summary={summary_tokens} tokens  saved≈{saved_tokens} tokens[/dim]",
                 classes="log-line",
             ))
-        except (IpcError, RuntimeError, OSError) as e:
-            self._append(Static(f"[red]compact error: {e}[/red]", classes="log-line"))
+        except (IpcError, RuntimeError, OSError, TimeoutError) as e:
+            self._append(Static(f"[red]compact error: {escape(str(e))}[/red]", classes="log-line"))
+        finally:
+            self._compacting = False
+            self._refresh_prompt()
 
 
     # 提交一轮聊天并立即返回消息循环，模型运行期间仍可处理键盘事件
@@ -545,14 +556,19 @@ class KamaTuiApp(App[None]):
         if content == "/compact":
             if (
                 self._client is not None and self._session_id is not None
-                and not self._busy and not self._session_closed
+                and not self._busy and not self._session_closed and not self._compacting
+                and not self._pending_permission_blocks
             ):
                 event.text_area.text = ""
-                self.run_worker(self._do_compact(), name="compact", exclusive=False)
+                self._compacting = True
+                self._refresh_prompt()
+                self._compact_task = asyncio.create_task(
+                    self._do_compact(self._client, self._session_id)
+                )
             return
         if (
             self._client is None or self._session_id is None or self._busy or self._session_closed
-            or self._pending_permission_blocks
+            or self._pending_permission_blocks or self._compacting
         ):
             self._append(Static("[yellow]agent busy or disconnected[/yellow]", classes="log-line"))
             return
@@ -586,7 +602,10 @@ class KamaTuiApp(App[None]):
 
     # 空闲时尽力关闭会话，运行中退出界面时让任务继续由 Core 托管
     async def action_quit(self) -> None:
-        if self._client is not None and self._session_id is not None and not self._busy:
+        if (
+            self._client is not None and self._session_id is not None
+            and not self._busy and not self._compacting
+        ):
             try:
                 await asyncio.wait_for(
                     self._client.send_command("session.close", {"session_id": self._session_id}), 1,
@@ -599,7 +618,7 @@ class KamaTuiApp(App[None]):
     def _append(self, widget: Widget) -> None:
         try:
             log_view = self.query_one("#log-view", VerticalScroll)
-        except NoMatches:
+        except (NoMatches, ScreenStackError):
             return
         if not log_view.is_attached:
             return
@@ -652,7 +671,9 @@ class KamaTuiApp(App[None]):
                     "topics": ["run.*", "step.*", "tool.*", "llm.token", "llm.usage", "log.*"],
                     "scope": "global",
                 }
-                params["topics"].extend(["session.*", "permission.*", "context.*"])
+                params["topics"].extend([
+                    "session.*", "permission.*", "context.*", "llm.stream_reset",
+                ])
                 if self._last_run_id is not None:
                     params["replay_from_run"] = self._last_run_id
                     params["after_seq"] = self._last_sequences.get(self._last_run_id, 0)
@@ -687,6 +708,9 @@ class KamaTuiApp(App[None]):
                     f"[bold]KamaClaude[/bold]  [red]subscribe error: {escape(str(exc))}[/red]"
                 )
             finally:
+                if self._compact_task is not None and not self._compact_task.done():
+                    self._compact_task.cancel()
+                    await asyncio.gather(self._compact_task, return_exceptions=True)
                 prompt = self._prompt()
                 if prompt is not None:
                     prompt.disabled = True
@@ -753,6 +777,12 @@ class KamaTuiApp(App[None]):
             tool_use_id = str(event.get("tool_use_id", ""))
             if tool_use_id in self._pending_permission_blocks:
                 self._resolve_permission(tool_use_id, str(event.get("decision", "denied")))
+            return
+
+        if t == "llm.stream_reset":
+            block = self._llm_streams.get(run_id)
+            if block is not None:
+                block.reset_stream()
             return
 
         if t == "llm.token":

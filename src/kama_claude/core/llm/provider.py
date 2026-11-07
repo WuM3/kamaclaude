@@ -9,8 +9,14 @@ from typing import Any
 import anthropic
 import httpx
 
-from kama_claude.core.bus.events import LlmModelSelectedEvent, LlmTokenEvent, LlmUsageEvent
+from kama_claude.core.bus.events import (
+    LlmModelSelectedEvent,
+    LlmStreamResetEvent,
+    LlmTokenEvent,
+    LlmUsageEvent,
+)
 from kama_claude.core.events.bus import EventBus
+from kama_claude.core.llm.base import DEFAULT_SYSTEM_PROMPT
 from kama_claude.core.llm.types import LlmResponse, ToolCallBlock, UsageStats
 
 _MODEL_CONTEXT_WINDOWS: dict[str, int] = {
@@ -30,11 +36,7 @@ def _context_window(model: str) -> int:
     return _MODEL_CONTEXT_WINDOWS.get(model, 200_000)
 
 
-_SYSTEM_PROMPT = (
-    "You are a helpful AI assistant. "
-    "Use the available tools to complete the user's goal. "
-    "When the goal is fully achieved, respond with a final answer and do not call any more tools."
-)
+_SYSTEM_PROMPT = DEFAULT_SYSTEM_PROMPT
 
 
 # 返回当前 UTC 时间的 ISO 8601 字符串
@@ -97,16 +99,18 @@ class AnthropicProvider:
 
         for attempt in range(1, _MAX_STREAM_RETRIES + 1):
             text_parts = []
+            if attempt > 1:
+                await bus.publish(LlmStreamResetEvent(
+                    run_id=run_id, step=step, attempt=attempt, ts=_now(),
+                ))
             try:
                 async with self._client.messages.stream(**kwargs) as stream:
                     async for text in stream.text_stream:
-                        # Only publish token events on the first attempt to avoid TUI duplicates
-                        if attempt == 1:
-                            await bus.publish(LlmTokenEvent(run_id=run_id, token=text, ts=_now()))
+                        await bus.publish(LlmTokenEvent(run_id=run_id, token=text, ts=_now()))
                         text_parts.append(text)
                     final_message = await stream.get_final_message()
                 break  # success
-            except (httpx.RemoteProtocolError, httpx.ReadError, httpx.ConnectError) as exc:
+            except (httpx.TransportError, anthropic.APIConnectionError) as exc:
                 if attempt == _MAX_STREAM_RETRIES:
                     log.error(
                         "stream failed after %d attempts run_id=%s step=%d: %s",
@@ -125,7 +129,7 @@ class AnthropicProvider:
         usage = final_message.usage
         cache_read: int = getattr(usage, "cache_read_input_tokens", 0) or 0
         cache_create: int = getattr(usage, "cache_creation_input_tokens", 0) or 0
-        context_pct = usage.input_tokens / _context_window(self._model)
+        context_pct = min(1.0, max(0.0, usage.input_tokens / _context_window(self._model)))
 
         await bus.publish(
             LlmUsageEvent(

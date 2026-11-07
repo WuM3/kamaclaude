@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import Any
 
 TOOL_RESULT_LIMIT = 8_000
@@ -12,8 +13,10 @@ def truncate_tool_results(
     limit: int = TOOL_RESULT_LIMIT,
     keep: int = TOOL_RESULT_KEEP,
 ) -> list[dict[str, Any]]:
+    if type(limit) is not int or type(keep) is not int or not (0 < keep <= limit):
+        raise ValueError("tool_result_keep must be positive and <= tool_result_limit")
     result = []
-    for msg in messages:
+    for msg in deepcopy(messages):
         if msg.get("role") != "user":
             result.append(msg)
             continue

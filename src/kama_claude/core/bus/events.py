@@ -87,6 +87,14 @@ class LlmTokenEvent(SequencedEvent):
     ts: str
 
 
+class LlmStreamResetEvent(SequencedEvent):
+    type: Literal["llm.stream_reset"] = "llm.stream_reset"
+    run_id: str
+    step: int
+    attempt: int
+    ts: str
+
+
 class LlmUsageEvent(SequencedEvent):
     type: Literal["llm.usage"] = "llm.usage"
     run_id: str
@@ -198,6 +206,7 @@ Event = Annotated[
     | ToolCallFinishedEvent
     | ToolCallFailedEvent
     | LlmTokenEvent
+    | LlmStreamResetEvent
     | LlmUsageEvent
     | LlmModelSelectedEvent
     | LogLineEvent
