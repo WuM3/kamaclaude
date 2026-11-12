@@ -21,8 +21,8 @@ from tests.integration.test_s4_merge_contract import session_core as session_cor
 
 
 @pytest.mark.parametrize("threshold", [0.0, 0.5])
-# 功能：真实文件读取后按配置截断模型副本；自动摘要只改内存，原始历史及最终回复均完整落盘
-# 设计：启用和禁用自动压缩各跑一轮真实 Runner，检查模型输入、三层背景、事件时序及磁盘原文
+# 功能：真实 Bash 输出按配置截断模型副本；自动摘要只改内存，原始输出及最终回复完整落盘
+# 设计：S7 的 read_file 已分页，改用 cat 产生长输出，继续检验 S6 的通用截断与自动压缩
 async def test_runner_layers_budget_and_auto_compaction(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, threshold: float,
 ) -> None:
@@ -54,7 +54,7 @@ async def test_runner_layers_budget_and_auto_compaction(
             assert "全局偏好" not in str(messages)
             if step == 1:
                 return LlmResponse(stop_reason="tool_use", tool_calls=[
-                    ToolCallBlock("read", "read_file", {"path": "large.txt"}),
+                    ToolCallBlock("read", "bash", {"command": "cat large.txt"}),
                 ], usage=UsageStats(input_tokens=180_000, output_tokens=10, context_pct=0.9))
             if threshold:
                 assert len(messages) == 2 and "关键结果 alpha" in str(messages)

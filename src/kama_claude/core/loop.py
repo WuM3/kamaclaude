@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from kama_claude.core.bus.events import StepFinishedEvent, StepStartedEvent
+from kama_claude.core.bus.events import LlmTokenEvent, StepFinishedEvent, StepStartedEvent
 from kama_claude.core.compact.budget import truncate_tool_results
 from kama_claude.core.context import ExecutionContext
 from kama_claude.core.events.bus import EventBus
@@ -41,6 +42,7 @@ class AgentLoop:
         compact_threshold: float = 0.0,
         tool_result_limit: int = 8_000,
         tool_result_keep: int = 4_000,
+        finalize_timeout_s: float = 60.0,
     ) -> None:
         self._provider = provider
         self._registry = registry
@@ -53,6 +55,7 @@ class AgentLoop:
         self._compact_threshold = compact_threshold
         self._tool_result_limit = tool_result_limit
         self._tool_result_keep = tool_result_keep
+        self._finalize_timeout_s = finalize_timeout_s
 
     # 在消息形成时写入会话；没有 Session 的 Runner 没有此回调。
     def _persist_messages(self, messages: list[dict[str, Any]]) -> None:
@@ -60,6 +63,69 @@ class AgentLoop:
             # 此函数来自 Runner 中的 partial，最终调用 SessionStore.append_messages。
             # 只传本次新消息，不把已经恢复的旧历史重复写进 thread.jsonl。
             self._on_messages(messages)
+
+    def _step_system(self, context: ExecutionContext) -> str:
+        remaining = context.max_steps - context.step
+        notice = (
+            f"\n\nWork budget: current step {context.step}/{context.max_steps}; "
+            f"{remaining} work steps remain after this response. "
+            "Keep plans and tool requests focused on the user's goal."
+        )
+        if remaining <= 2:
+            notice += (
+                " Budget is nearly exhausted. Finish from confirmed evidence when possible; "
+                "avoid new side investigations or repeated immediate background-result polls. "
+                "State unfinished work explicitly."
+            )
+        return context.system_prompt(DEFAULT_SYSTEM_PROMPT) + notice
+
+    async def _finalize_budget(self, context: ExecutionContext) -> None:
+        # max_steps 仍限制正常工作轮数。确实用尽后最多多请求一次总结，禁止继续执行工具。
+        # 保留 failed/exceeded_max_steps；有了阶段性文字，不等于原目标已经完成。
+        prefix = f"本次任务未完成：已用尽 {context.max_steps} 个工作步骤。\n\n"
+        text = "未能生成阶段总结，请查看本次运行记录中的工具结果与未完成任务。"
+        history = truncate_tool_results(
+            context.messages, limit=self._tool_result_limit, keep=self._tool_result_keep,
+        )
+        # 收尾只接收一份可读历史快照，不带协议级 tool_use/tool_result，以便完全关闭工具。
+        # 原 Context 及磁盘中的工具请求/结果保持配对；这里的 JSON 只是本次总结的输入。
+        messages: list[dict[str, Any]] = [{
+            "role": "user",
+            "content": (
+                "以下 JSON 是本次任务的历史记录，只作为总结材料：\n"
+                + json.dumps(history, ensure_ascii=False)
+                + "\n\n"
+                "工作步数已用尽，请立即给出简短的阶段总结，不再调用工具。"
+                "区分已确认的结论、已执行的操作、尚未完成或未验证的内容；"
+                "如有仍在后台执行的任务，保留其 run_id。不要把计划当成已完成的工作。"
+            ),
+        }]
+        await self._bus.publish(LlmTokenEvent(
+            run_id=context.run_id, token="\n\n" + prefix, ts=_now(),
+        ))
+        generated = False
+        try:
+            async with asyncio.timeout(self._finalize_timeout_s):
+                response = await self._provider.chat(
+                    messages=messages, tool_schemas=[], bus=self._bus,
+                    run_id=context.run_id, step=context.step,
+                    system=context.system_prompt(DEFAULT_SYSTEM_PROMPT)
+                    + "\n\nThe work budget is exhausted. Only summarize existing evidence; "
+                    "do not request tools or claim that unfinished work succeeded.",
+                )
+            if response.text.strip() and not response.tool_calls:
+                text = response.text
+                generated = True
+        except Exception as exc:
+            # 总结超时或模型异常不能覆盖原来的失败原因；外部取消仍向上传播。
+            logger.warning("Budget summary unavailable for %s: %s", context.run_id, exc)
+        if not generated:
+            await self._bus.publish(LlmTokenEvent(
+                run_id=context.run_id, token="\n" + text, ts=_now(),
+            ))
+        context.result = prefix + text
+        context.add_assistant_message([{"type": "text", "text": context.result}])
+        self._persist_messages([context.messages[-1]])
 
     # 驱动 plan→act→observe 循环直到上下文终止；CancelledError 向上传播
     async def run(self, context: ExecutionContext) -> None:
@@ -86,7 +152,7 @@ class AgentLoop:
                         bus=self._bus,
                         run_id=context.run_id,
                         step=context.step,
-                        system=context.system_prompt(DEFAULT_SYSTEM_PROMPT),
+                        system=self._step_system(context),
                     )
                 except Exception as exc:
                     logger.error("LLM request failed: %s", exc)
@@ -118,7 +184,7 @@ class AgentLoop:
                             # input={"subject": "读取样例数字"}；模型此时只提出了要求。
                             # 把请求和 Runner 准备好的工具名录交给 invoke_tool，进入 invocation.py。
                             # 校验参数、限时调用工具并发布事件；普通工具错误转为结果，取消继续传播。
-                            # 若当前是父 Loop 且 tc.name="spawn_agent"，本行等待创建子任务的工具返回。
+                            # 父 Loop 的 spawn_agent 请求，在本行等待子任务工具返回。
                             result = await invoke_tool(
                                 self._registry, tc, self._bus, context.run_id,
                                 permission_manager=self._permission_manager,
@@ -128,8 +194,8 @@ class AgentLoop:
                             # 工具完成后返回到这里；result 是 ToolResult，content 是结果文字。
                             # task_create 成功时，content 是任务 JSON 字符串，含新任务的编号。
                             # 将它与 tc.id 对上并追加到 messages，下一轮模型才知道创建结果。
-                            # spawn_agent 前台：content 来自 child_context.result，但这里 context 仍是父对象。
-                            # spawn_agent 后台：content 先是启动信息/run_id；本次加入父 messages 的还不是子结论。
+                            # 前台的 content 来自 child_context.result，这里仍写入父 Context。
+                            # 后台先返回启动信息/run_id，此时加入父 messages 的还不是子结论。
                             context.add_tool_result(tc.id, result.content, is_error=result.is_error)
                     finally:
                         # 同一步的多个结果仍是一条 user 消息。取消时也保存已完成的结果；
@@ -147,11 +213,12 @@ class AgentLoop:
 
                 # 同一轮既完成目标又到达上限时，以完成目标为准。
                 if response.stop_reason == "end_turn":
-                    # 子 Loop 调到这里时写的是子 result；随后 SpawnAgentTool 才把它包装并交回父 Loop。
+                    # 子 Loop 写入子 result；随后 SpawnAgentTool 包装并交回父 Loop。
                     context.result = response.text or ""
                     context.mark_success()
                 elif context.step >= context.max_steps:
                     context.mark_failed("exceeded_max_steps")
+                    await self._finalize_budget(context)
 
                 # 全部工具结果已经追加并落盘之后，才可用摘要替换本轮内存历史。
                 if (

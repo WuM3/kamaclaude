@@ -90,6 +90,17 @@ async def test_success_returns_content_and_finished_event() -> None:
     assert "tool.call_failed" not in types
 
 
+# 为子 Agent 延长外层时限不能把普通工具的默认保护一并取消。
+async def test_ordinary_tool_keeps_default_timeout(monkeypatch) -> None:
+    from kama_claude.core.tools import invocation
+
+    registry = ToolRegistry()
+    registry.register(_SlowTool())
+    monkeypatch.setattr(invocation, "_DEFAULT_TIMEOUT", 0.01)
+    result = await invoke_tool(registry, _call("slow"), EventBus(), "ordinary")
+    assert result.is_error and result.error_type == "timeout"
+
+
 # 功能：验证调用不存在的工具时返回 runtime_error 并发布 failed 事件而非 finished
 # 设计：传入空 registry，确认 error_type 和事件类型同时正确，排除"未知工具却发布了 finished"的情况
 async def test_unknown_tool_returns_runtime_error() -> None:

@@ -99,7 +99,10 @@ class AgentRunner:
             return allowed is None or name in allowed
 
         registry = ToolRegistry()
-        for t in [ReadFileTool(), BashTool(), WriteFileTool(), ListDirTool()]:
+        for t in [
+            ReadFileTool(max_output_chars=self._config.compaction.tool_result_limit),
+            BashTool(), WriteFileTool(), ListDirTool(),
+        ]:
             if _ok(t.name):
                 registry.register(t)
         for t in [
@@ -135,13 +138,17 @@ class AgentRunner:
                         session_id=session_id,
                         depth=0,
                         compaction_config=self._config.compaction,
+                        subagent_config=self._config.subagent,
+                        finalize_timeout_s=self._config.agent.finalize_timeout_s,
                         mcp_tools=list(self._mcp_manager.get_tools())
                         if self._mcp_manager is not None
                         else None,
                     )
                 )
             if _ok("agent_result"):
-                registry.register(AgentResultTool(self._task_registry))
+                registry.register(AgentResultTool(
+                    self._task_registry, default_wait_s=self._config.subagent.result_wait_s
+                ))
         if self._mcp_manager is not None:
             for mcp_tool in self._mcp_manager.get_tools():
                 if _ok(mcp_tool.name):
@@ -300,6 +307,7 @@ class AgentRunner:
                     compact_threshold=self._config.compaction.auto_threshold,
                     tool_result_limit=self._config.compaction.tool_result_limit,
                     tool_result_keep=self._config.compaction.tool_result_keep,
+                    finalize_timeout_s=self._config.agent.finalize_timeout_s,
                 )
                 # 把注册表交给 AgentLoop，后续每轮按工具名称取出已有对象调用。
 

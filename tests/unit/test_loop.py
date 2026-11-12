@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import BaseModel
@@ -118,6 +119,78 @@ async def test_max_steps_marks_failed() -> None:
     assert ctx.status == "failed"
     assert ctx.reason == "exceeded_max_steps"
     assert ctx.step == 2
+
+
+# 真实工具结果进入收尾请求；总结写入持久化回调，但业务失败状态不能被 end_turn 改写。
+async def test_exhausted_budget_summarizes_existing_results_without_tools() -> None:
+    provider = AsyncMock()
+    provider.chat.side_effect = [
+        LlmResponse(stop_reason="tool_use", tool_calls=[_tc(inp={"msg": "已确认的证据"})]),
+        LlmResponse(stop_reason="end_turn", text="已确认一项，另外两项尚未验证。"),
+    ]
+    tools = ToolRegistry()
+    tools.register(_EchoTool())
+    persisted = []
+    bus = EventBus()
+    events = await _events(bus)
+    context = _ctx(max_steps=1)
+    await AgentLoop(provider, tools, bus, on_messages=persisted.extend).run(context)
+    assert context.status == "failed" and context.reason == "exceeded_max_steps"
+    assert context.step == 1 and provider.chat.await_count == 2
+    final_call = provider.chat.call_args_list[-1].kwargs
+    assert final_call["tool_schemas"] == []
+    assert "已确认的证据" in final_call["messages"][0]["content"]
+    assert len(final_call["messages"]) == 1
+    assert "Budget is nearly exhausted" in provider.chat.call_args_list[0].kwargs["system"]
+    assert "本次任务未完成" in context.result and "尚未验证" in context.result
+    assert persisted[-1] == context.messages[-1]
+    assert persisted[-1]["content"][0]["text"] == context.result
+    assert [e.type for e in events].count("step.started") == 1
+    assert [e.type for e in events].count("step.finished") == 1
+    assert any(e.type == "llm.token" and "本次任务未完成" in e.token for e in events)
+
+
+async def test_natural_answer_at_last_step_succeeds_without_extra_summary() -> None:
+    provider = AsyncMock()
+    provider.chat.return_value = LlmResponse(stop_reason="end_turn", text="完整回答")
+    context = _ctx(max_steps=1)
+    await AgentLoop(provider, ToolRegistry(), EventBus()).run(context)
+    assert context.status == "success" and context.result == "完整回答"
+    assert provider.chat.await_count == 1
+
+
+@pytest.mark.parametrize("failure", ["timeout", "exception", "tool_call", "empty"])
+# 收尾模型仍要调用工具、超时或异常时不能继续工作，也不能破坏原失败原因和历史配对。
+async def test_budget_summary_failure_is_bounded_and_does_not_execute_tools(failure: str) -> None:
+    provider = AsyncMock()
+    calls = 0
+
+    async def chat(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return LlmResponse(stop_reason="tool_use", tool_calls=[_tc()])
+        if failure == "timeout":
+            await asyncio.Event().wait()
+        if failure == "exception":
+            raise RuntimeError("summary failed")
+        if failure == "tool_call":
+            return LlmResponse(stop_reason="tool_use", tool_calls=[_tc(uid="must-not-run")])
+        return LlmResponse(stop_reason="end_turn", text="  \n")
+
+    provider.chat.side_effect = chat
+    tools = ToolRegistry()
+    tool = _EchoTool()
+    tool.invoke = AsyncMock(wraps=tool.invoke)
+    tools.register(tool)
+    context = _ctx(max_steps=1)
+    await asyncio.wait_for(AgentLoop(
+        provider, tools, EventBus(), finalize_timeout_s=0.01,
+    ).run(context), 2)
+    assert calls == 2 and tool.invoke.await_count == 1
+    assert context.reason == "exceeded_max_steps" and context.status == "failed"
+    assert "未能生成阶段总结" in context.result
+    assert "must-not-run" not in str(context.messages)
 
 
 # 功能：验证"调工具 → end_turn"的两步路径最终标记为 success

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import tomllib
 from dataclasses import dataclass, field
@@ -29,6 +30,13 @@ class LoggingConfig:
 @dataclass
 class AgentConfig:
     max_steps: int = _DEFAULT_MAX_STEPS
+    finalize_timeout_s: float = 60.0  # 用尽工作步数后，额外一次无工具总结的时限
+
+
+@dataclass
+class SubagentConfig:
+    run_timeout_s: float = 600.0  # 前台、后台子 Loop 共用的总时限（含模型、工具、审批）
+    result_wait_s: float = 60.0  # agent_result 默认在 Core 内等待，最多允许 90 秒
 
 
 @dataclass
@@ -78,6 +86,7 @@ class KamaConfig:
     port: int = _DEFAULT_PORT
     logging: LoggingConfig = field(default_factory=LoggingConfig)
     agent: AgentConfig = field(default_factory=AgentConfig)
+    subagent: SubagentConfig = field(default_factory=SubagentConfig)
     llm: LlmConfig = field(default_factory=LlmConfig)
     trace: TraceConfig = field(default_factory=TraceConfig)
     permission: PermissionConfig = field(default_factory=PermissionConfig)
@@ -122,6 +131,7 @@ def _apply_toml(config: KamaConfig, data: dict[str, Any]) -> None:
         "core",
         "logging",
         "agent",
+        "subagent",
         "llm",
         "trace",
         "permission",
@@ -167,7 +177,7 @@ def _apply_toml(config: KamaConfig, data: dict[str, Any]) -> None:
         agent = data["agent"]
         if not isinstance(agent, dict):
             raise SystemExit("Config error: [agent] must be a table")
-        unknown_agent: set[str] = set(agent.keys()) - {"max_steps"}
+        unknown_agent: set[str] = set(agent.keys()) - {"max_steps", "finalize_timeout_s"}
         if unknown_agent:
             raise SystemExit(f"Unknown [agent] keys: {', '.join(sorted(unknown_agent))}")
         if "max_steps" in agent:
@@ -175,6 +185,26 @@ def _apply_toml(config: KamaConfig, data: dict[str, Any]) -> None:
             if not isinstance(val, int) or val <= 0:
                 raise SystemExit("Config error: agent.max_steps must be a positive integer")
             config.agent.max_steps = val
+        if "finalize_timeout_s" in agent:
+            config.agent.finalize_timeout_s = _seconds(
+                agent["finalize_timeout_s"], "agent.finalize_timeout_s"
+            )
+
+    if "subagent" in data:
+        subagent = data["subagent"]
+        if not isinstance(subagent, dict):
+            raise SystemExit("Config error: [subagent] must be a table")
+        unknown_subagent = set(subagent) - {"run_timeout_s", "result_wait_s"}
+        if unknown_subagent:
+            raise SystemExit(f"Unknown [subagent] keys: {', '.join(sorted(unknown_subagent))}")
+        if "run_timeout_s" in subagent:
+            config.subagent.run_timeout_s = _seconds(
+                subagent["run_timeout_s"], "subagent.run_timeout_s"
+            )
+        if "result_wait_s" in subagent:
+            config.subagent.result_wait_s = _seconds(
+                subagent["result_wait_s"], "subagent.result_wait_s", allow_zero=True, maximum=90
+            )
 
     if "llm" in data:
         llm = data["llm"]
@@ -330,8 +360,34 @@ def _apply_toml(config: KamaConfig, data: dict[str, Any]) -> None:
                 config.mcp.servers.append(s)
 
 
+def _seconds(
+    value: Any, name: str, *, allow_zero: bool = False, maximum: float | None = None
+) -> float:
+    if type(value) not in (int, float) or not math.isfinite(value):
+        raise SystemExit(f"Config error: {name} must be a finite number")
+    if value < 0 or (value == 0 and not allow_zero) or (maximum is not None and value > maximum):
+        bounds = f"0..{maximum:g}" if maximum is not None else (">= 0" if allow_zero else "> 0")
+        raise SystemExit(f"Config error: {name} must be {bounds}")
+    return float(value)
+
+
 # 用 KAMA_* 环境变量覆盖 config 中对应字段（若变量已设置）
 def _apply_env(config: KamaConfig) -> None:
+    for name, target, attribute, allow_zero, maximum in (
+        ("KAMA_FINALIZE_TIMEOUT_S", config.agent, "finalize_timeout_s", False, None),
+        ("KAMA_SUBAGENT_TIMEOUT_S", config.subagent, "run_timeout_s", False, None),
+        ("KAMA_AGENT_RESULT_WAIT_S", config.subagent, "result_wait_s", True, 90.0),
+    ):
+        raw = os.environ.get(name)
+        if raw is not None:
+            try:
+                value = float(raw)
+            except ValueError:
+                raise SystemExit(f"Config error: {name} must be a number") from None
+            setattr(
+                target, attribute, _seconds(value, name, allow_zero=allow_zero, maximum=maximum)
+            )
+
     host = os.environ.get("KAMA_HOST")
     if host is not None:
         config.host = host

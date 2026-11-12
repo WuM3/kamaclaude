@@ -68,7 +68,7 @@ async def invoke_tool(
     tool_call: ToolCallBlock,
     bus: EventBus,
     run_id: str,
-    timeout: float = _DEFAULT_TIMEOUT,
+    timeout: float | None = None,
     *,
     permission_manager: PermissionManager | None = None,
     session_id: str = "",
@@ -93,7 +93,7 @@ async def _invoke_tool(
     tool_call: ToolCallBlock,
     bus: EventBus,
     run_id: str,
-    timeout: float,
+    timeout: float | None,
     *,
     permission_manager: PermissionManager | None,
     session_id: str,
@@ -123,6 +123,12 @@ async def _invoke_tool(
             bus, run_id, tool_call,
             "runtime_error", f"unknown tool: {tool_call.name}", elapsed(),
         )
+
+    # 显式传入的 timeout 优先；否则采用工具声明或普通工具的 120 秒。
+    # spawn_agent 内部另有限制整个子 Loop 的时限，外层留出记录结束事件的时间。
+    execution_timeout = timeout if timeout is not None else tool.execution_timeout_s
+    if execution_timeout is None:
+        execution_timeout = _DEFAULT_TIMEOUT
 
     # 先看这个工具的必填参数；task_create 要求 subject，缺少就返回错误给 Loop。
     # spawn_agent 要求 description、prompt；这一关只看键是否存在，空文本等留给下一关检查。
@@ -209,7 +215,7 @@ async def _invoke_tool(
             # 到这里才实际执行已批准的工具；等待的是该工具 invoke 的返回值，并限制执行时间。
             # 本例实际进入 SpawnAgentTool.invoke；前台返回子任务结果，后台返回启动信息和编号。
             result = await asyncio.wait_for(
-                tool.invoke(dict(params)), timeout=timeout
+                tool.invoke(dict(params)), timeout=execution_timeout
             )
         except RateLimitedError as exc:
             error_class = "rate_limited"
@@ -217,7 +223,7 @@ async def _invoke_tool(
         except TimeoutError:
             return await _fail(
                 bus, run_id, tool_call,
-                "timeout", f"tool timed out after {timeout}s", elapsed(),
+                "timeout", f"tool timed out after {execution_timeout}s", elapsed(),
                 attempt=attempt,
             )
         except Exception as exc:

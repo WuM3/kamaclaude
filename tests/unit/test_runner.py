@@ -186,12 +186,16 @@ async def test_extra_handlers_receive_events(tmp_path: Path) -> None:
     assert len(secondary) > 0
 
 
-# 功能：验证 config.agent.max_steps 被正确传递给 AgentLoop，控制 LLM 调用次数上限
-# 设计：用 LoopingProvider 的调用次数反推 max_steps 是否生效，不依赖内部状态检查，从行为角度验证配置传递
+# 功能：max_steps 限制正常工作轮数，用尽后仅多一次不执行工具的收尾请求。
+# 设计：循环 Provider 拒绝收尾仍要求工具，验证实际工作次数、最终状态与结束事件。
 async def test_config_max_steps_passed_to_loop(tmp_path: Path) -> None:
     provider = _LoopingProvider()
-    await _run(provider=provider, config=_config(max_steps=3), tmp_path=tmp_path)
-    assert provider._call == 3
+    events = await _run(provider=provider, config=_config(max_steps=3), tmp_path=tmp_path)
+    assert provider._call == 4
+    assert len([e for e in events if e.type == "tool.call_started"]) == 3
+    finished = events[-1]
+    assert finished.type == "run.finished" and finished.steps == 3
+    assert finished.status == "failed" and finished.reason == "exceeded_max_steps"
 
 
 # 功能：验证 run.started 和 run.finished 事件使用相同且非空的 run_id

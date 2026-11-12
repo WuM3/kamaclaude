@@ -16,7 +16,7 @@ from kama_claude.core.bus.events import (
     SubagentStartedEvent,
 )
 from kama_claude.core.compact.compactor import Compactor
-from kama_claude.core.config import CompactionConfig
+from kama_claude.core.config import CompactionConfig, SubagentConfig
 from kama_claude.core.context import ExecutionContext
 from kama_claude.core.events.bus import EventBus
 from kama_claude.core.events.writer import EventWriter
@@ -62,7 +62,8 @@ class SpawnAgentTool(BaseTool):
         "Spawn an isolated sub-agent to handle a self-contained sub-task. "
         "The sub-agent starts with a clean context containing only the provided prompt — "
         "it does not inherit the current conversation history. "
-        "Use run_in_background=true to run in parallel; retrieve result later with agent_result."
+        "Use foreground mode when the next step needs the result. "
+        "Use run_in_background=true for independent parallel work; retrieve it with agent_result."
     )
     input_schema: dict[str, Any] = {
         "type": "object",
@@ -80,7 +81,7 @@ class SpawnAgentTool(BaseTool):
             },
             "run_in_background": {
                 "type": "boolean",
-                "description": "When true, returns immediately with a run_id; use agent_result to poll.",  # noqa: E501
+                "description": "When true, returns a run_id immediately; agent_result can wait for it.",  # noqa: E501
             },
             "subagent_type": {
                 "type": "string",
@@ -105,6 +106,8 @@ class SpawnAgentTool(BaseTool):
         depth: int = 0,
         *,
         compaction_config: CompactionConfig | None = None,
+        subagent_config: SubagentConfig | None = None,
+        finalize_timeout_s: float = 60.0,
         mcp_tools: list[BaseTool] | None = None,
     ) -> None:
         self._provider = provider
@@ -117,6 +120,10 @@ class SpawnAgentTool(BaseTool):
         self._session_id = session_id
         self._depth = depth
         self._compaction = compaction_config or CompactionConfig()
+        self._subagent = subagent_config or SubagentConfig()
+        self._finalize_timeout_s = finalize_timeout_s
+        # 子 Loop 自己计时并写结束事件；外层工具超时多留 10 秒收尾，避免仍被 120 秒切断。
+        self.execution_timeout_s = self._subagent.run_timeout_s + 10.0
         self._mcp_tools = mcp_tools or []
 
     # 派生子 agent，前台时阻塞直到完成并返回结果，后台时立即返回 run_id
@@ -172,6 +179,7 @@ class SpawnAgentTool(BaseTool):
             compact_threshold=self._compaction.auto_threshold,
             tool_result_limit=self._compaction.tool_result_limit,
             tool_result_keep=self._compaction.tool_result_keep,
+            finalize_timeout_s=self._finalize_timeout_s,
         )
 
         if p.run_in_background:
@@ -237,8 +245,13 @@ class SpawnAgentTool(BaseTool):
                 )
                 try:
                     # 参数名在这里变成 loop/context，但实参仍是上面传入的 child_loop/child_context。
-                    # 子循环结束后先回到本方法收尾，再回 invoke；不会直接跳到父 Runner 的 await 后面。
-                    await loop.run(context)
+                    # 子循环结束后先在此收尾，再回 invoke；不会直接回到父 Runner。
+                    # 前台和后台都走这里。时限包含模型等待、工具执行、权限审批和最终总结。
+                    async with asyncio.timeout(self._subagent.run_timeout_s):
+                        await loop.run(context)
+                except TimeoutError:
+                    # asyncio.timeout 先取消 Loop，再转成 TimeoutError；覆盖临时的 cancelled。
+                    context.mark_failed("timeout")
                 except asyncio.CancelledError:
                     context.mark_failed("cancelled")
                     raise
@@ -287,7 +300,7 @@ class SpawnAgentTool(BaseTool):
 
         registry = ToolRegistry()
         _all_tools = [
-            ReadFileTool(),
+            ReadFileTool(max_output_chars=self._compaction.tool_result_limit),
             BashTool(),
             WriteFileTool(),
             ListDirTool(),
@@ -321,18 +334,23 @@ class SpawnAgentTool(BaseTool):
                 session_id=self._session_id,
                 depth=self._depth + 1,
                 compaction_config=self._compaction,
+                subagent_config=self._subagent,
+                finalize_timeout_s=self._finalize_timeout_s,
                 mcp_tools=self._mcp_tools,
             )
             if _allowed("spawn_agent"):
                 registry.register(nested)
             if _allowed("agent_result"):
-                registry.register(AgentResultTool(self._task_registry))
+                registry.register(AgentResultTool(
+                    self._task_registry, default_wait_s=self._subagent.result_wait_s
+                ))
 
         return registry
 
 
 class AgentResultParams(BaseModel):
-    run_id: str
+    run_id: str = Field(min_length=1)
+    wait_seconds: float | None = Field(default=None, ge=0, le=90, allow_inf_nan=False)
 
 
 # 前台返回与后台查询共用业务状态判断，避免协程正常退出掩盖模型失败。
@@ -340,10 +358,12 @@ def _context_result(context: ExecutionContext) -> ToolResult:
     if context.status == "success":
         return ToolResult(content=context.result or "Subagent completed with no text result.")
     return ToolResult(
-        content=context.result
-        or (f"Subagent failed (status={context.status}, reason={context.reason})"),
+        content=(
+            f"Subagent failed (status={context.status}, reason={context.reason})"
+            + (f"\nPartial result:\n{context.result}" if context.result else "")
+        ),
         is_error=True,
-        error_type="runtime_error",
+        error_type="timeout" if context.reason == "timeout" else "runtime_error",
     )
 
 
@@ -352,7 +372,9 @@ class AgentResultTool(BaseTool):
     name = "agent_result"
     description = (
         "Retrieve the result of a background sub-agent previously started with spawn_agent. "
-        "Returns 'still running' if the sub-agent has not yet completed."
+        "Waits inside Core for up to the configured default (60s by default), without extra model "
+        "calls. Returns 'still running' if pending. Use wait_seconds=0 for a quick poll. "
+        "A query timeout does not cancel the sub-agent."
     )
     input_schema: dict[str, Any] = {
         "type": "object",
@@ -361,14 +383,23 @@ class AgentResultTool(BaseTool):
                 "type": "string",
                 "description": "The run_id returned by spawn_agent(run_in_background=true)",
             },
+            "wait_seconds": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 90,
+                "description": "Seconds to wait (0 polls immediately; omitted uses config).",
+            },
         },
         "required": ["run_id"],
     }
     params_model = AgentResultParams
 
     # 初始化，持有共享的后台任务注册表
-    def __init__(self, task_registry: BackgroundTaskRegistry) -> None:
+    def __init__(
+        self, task_registry: BackgroundTaskRegistry, *, default_wait_s: float = 60.0
+    ) -> None:
         self._task_registry = task_registry
+        self._default_wait_s = default_wait_s
 
     # 查询指定 run_id 的后台任务状态，返回结果或错误
     async def invoke(self, params: dict[str, object]) -> ToolResult:
@@ -381,7 +412,11 @@ class AgentResultTool(BaseTool):
                 error_type="runtime_error",
             )
         task, context = entry
-        # 此处 context 是注册表保存的子 Context；查询只看当前状态，不会 await 到任务完成。
+        # 此处 context 是注册表保存的子 Context。等候发生在 Core，不会反复消耗父模型步数。
+        wait_seconds = self._default_wait_s if p.wait_seconds is None else p.wait_seconds
+        if not task.done() and wait_seconds > 0:
+            # asyncio.wait 不会在等待超时或查询被取消时连带取消子任务；不要 wait_for(task)。
+            await asyncio.wait({task}, timeout=wait_seconds)
         if not task.done():
             return ToolResult(content="still running")
         if task.cancelled():

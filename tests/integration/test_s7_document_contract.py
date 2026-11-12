@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sys
 from collections.abc import AsyncGenerator
 from pathlib import Path
@@ -13,7 +14,13 @@ import pytest
 from kama_claude.core import daemon, runner
 from kama_claude.core.agents.loader import AgentProfileLoader
 from kama_claude.core.bus.events import LlmTokenEvent
-from kama_claude.core.config import KamaConfig, McpConfig, McpServerConfig, TraceConfig
+from kama_claude.core.config import (
+    CompactionConfig,
+    KamaConfig,
+    McpConfig,
+    McpServerConfig,
+    TraceConfig,
+)
 from kama_claude.core.daemon import CoreApp
 from kama_claude.core.events.bus import EventBus
 from kama_claude.core.ipc.server import SocketServer
@@ -109,6 +116,61 @@ async def test_skill_template_and_whitelist_reach_real_runner(
 # 从指定 Run 的独立文件读取事件，供成功、失败和取消路径共用。
 def _read_events(run_path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in (run_path / "events.jsonl").read_text("utf-8").splitlines()]
+
+
+@pytest.mark.parametrize("use_child", [False, True])
+# 功能：配置的小截断阈值能传到父/子真实文件工具，模型按游标读到末尾，页内容与日志一致。
+# 设计：只替代模型决策，保留 Runner、spawn、Loop、invocation 和文件读取，避免只测工具构造。
+async def test_paged_reads_reach_model_intact_in_parent_and_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_child: bool,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    original = "行甲🙂\r\n" * 70 + "关键结论在末尾"
+    (tmp_path / "source.txt").write_bytes(original.encode("utf-8"))
+    pages: list[str] = []
+    outputs: list[str] = []
+
+    async def collect(event: Any) -> None:
+        if event.type == "tool.call_finished" and event.tool_name == "read_file":
+            outputs.append(event.output)
+
+    class PagedProvider:
+        async def chat(self, messages: Any, tool_schemas: Any, bus: Any,
+                       run_id: str, *, step: int = 0, system: str = "") -> LlmResponse:
+            if use_child and messages[0]["content"] == "父目标":
+                if step == 1:
+                    return LlmResponse(stop_reason="tool_use", tool_calls=[ToolCallBlock(
+                        "spawn", "spawn_agent", {
+                            "description": "分页检查", "prompt": "子目标", "subagent_type": "executor",
+                        },
+                    )])
+                assert messages[-1]["content"][0]["content"] == "已读到关键结论在末尾"
+                return LlmResponse(stop_reason="end_turn", text="父任务完成")
+            offset = 0
+            if step > 1:
+                output = messages[-1]["content"][0]["content"]
+                assert output == outputs[-1] and len(output) <= 160
+                assert "chars omitted" not in output
+                header, body = output.split("\n", 1)
+                match = re.fullmatch(r"\[read_file offset=(\d+) next_offset=(\d+) eof=(true|false)\]", header)
+                assert match is not None
+                pages.append(body)
+                if match[3] == "true":
+                    assert "".join(pages) == original
+                    return LlmResponse(stop_reason="end_turn", text="已读到关键结论在末尾")
+                offset = int(match[2])
+            return LlmResponse(stop_reason="tool_use", tool_calls=[ToolCallBlock(
+                f"read-{step}", "read_file", {"path": "source.txt", "offset": offset},
+            )])
+
+    bus = EventBus()
+    bus.subscribe(collect)
+    config = KamaConfig(compaction=CompactionConfig(tool_result_limit=160, tool_result_keep=50))
+    context = await AgentRunner(config, provider=PagedProvider(), bus=bus, runs_dir=tmp_path / "runs").run(
+        "父目标" if use_child else "直接读取",
+    )
+    assert context.status == "success" and "".join(pages) == original
+    assert len(outputs) > 1
 
 
 # 功能：内建编排依次运行三种角色，实际执行任务卡、写文件和审查，审批通过同一 IPC 连接。
@@ -231,7 +293,7 @@ class BackgroundProvider:
                     "description": "后台测试", "prompt": "后台独立目标", "run_in_background": True,
                 })])
             return LlmResponse(stop_reason="tool_use", tool_calls=[ToolCallBlock(
-                "query", "agent_result", {"run_id": self.child_id},
+                "query", "agent_result", {"run_id": self.child_id, "wait_seconds": 0},
             )])
         self.results.append(messages[-1]["content"][0])
         return LlmResponse(stop_reason="end_turn", text="本轮结束")

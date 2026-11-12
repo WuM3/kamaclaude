@@ -2,7 +2,7 @@
 
 > 从一个 Agent 包办所有任务，走向可复用的工作流、明确的角色分工和可扩展的外部工具。
 
-核对日期：2026-11-07。以下以当前 `stage/s7` 的源码及工作区改动为准；原说明中的后台任务生命周期、Skill 参数传递和 MCP 错误处理已按代码修正。
+核对日期：2026-11-08。以下以当前 `stage/s7` 的源码及工作区改动为准；后台查询等待、子任务独立时限、文件分页和步数用尽后的总结已按本次运行排查补齐。
 
 [![Stage](https://img.shields.io/badge/Stage-S7-2563eb)](#)
 ![Python](https://img.shields.io/badge/Python-3.12-3776ab)
@@ -182,7 +182,8 @@ flowchart TD
     B --> D["后台 AgentLoop 持续运行"]
     D --> E["更新 Context 状态和结果"]
     C --> F["agent_result 查询"]
-    F --> G{"Task 已结束？"}
+    F --> W["Core 内等待，默认最多 60 秒"]
+    W --> G{"Task 已结束？"}
     G -- 否 --> H["返回 still running"]
     G -- 是 --> I["检查 cancelled + exception"]
     I --> J["检查 Context.status，再读取 result"]
@@ -199,6 +200,33 @@ flowchart TD
 `Task.result()` 正常返回 `None`，Agent 的业务结果在 `context.result` 中。
 
 聊天模式的注册表由 Session 持有并传给每个新 Runner，因此同一 Session 的后续消息仍能查询旧后台任务。父 Run 正常结束时任务可继续；取消父 Run、关闭 Session、one-shot 退出或 Core 关闭会取消并等待相关任务。注册表仍只存在于内存中，重启不能恢复运行中的协程。
+
+### 本次运行排查后的四项改进
+
+| 问题 | 当前行为 |
+|------|---------|
+| 反复查询后台任务，消耗父 Agent 步数 | `agent_result` 默认在 Core 内等最多 60 秒；`wait_seconds=0` 才立即查询，单次最多 90 秒。等待到期或取消查询不会取消子任务 |
+| 前台子任务被普通工具的 120 秒切断 | 前台、后台子 Loop 都有独立总时限，默认 600 秒，包含模型、工具、审批和收尾；外层 spawn 调用多留 10 秒写结束记录。普通工具仍默认 120 秒 |
+| 文件后半截被截断，模型误以为读完了 | `read_file(path, offset=0, limit=3500)` 按字符分页，大文件返回 `next_offset` 与 `eof`；每页总输出适配当前截断阈值，短文件仍直接返回正文 |
+| 用尽步数后没有可用报告 | 提前提醒剩余步数；耗尽正常工作步数后，最多再请求一次无工具总结，默认限时 60 秒。保存部分结论，状态仍是 `failed / exceeded_max_steps` |
+
+例如第一页显示 `[read_file offset=0 next_offset=3500 eof=false]`，下一次就用 `offset=3500` 继续。位置按 Python 字符串中的字符计算，例如 `甲` 与 `🙂` 各占一个位置。`eof=false` 表示还没读完。分段读取没有原来的 512 KiB 总读取上限；S6 对其他过长工具结果的截断继续生效。
+
+步数配置仍表示工作轮数：`max_steps=20` 最多执行 20 轮正常模型决策，耗尽后至多再有 1 次总结请求；最后一轮直接正常回答仍算成功。总结只整理已有证据，不执行新工具，也不保证未完成目标因此达成。内建编排提示词同时缩短默认计划，并建议有依赖的阶段前台等待。
+
+可在项目 `.kama/config.toml` 或用户 `~/.kama/config.toml` 配置：
+
+```toml
+[agent]
+max_steps = 20
+finalize_timeout_s = 60
+
+[subagent]
+run_timeout_s = 600
+result_wait_s = 60
+```
+
+环境变量覆盖项分别为 `KAMA_MAX_STEPS`、`KAMA_FINALIZE_TIMEOUT_S`、`KAMA_SUBAGENT_TIMEOUT_S` 和 `KAMA_AGENT_RESULT_WAIT_S`。两个执行时限必须大于 0，默认查询等待可设为 0～90 秒。修改后重启 Core。子任务总时限先耗尽时直接以 `timeout` 结束，不再启动额外总结。
 
 ## MCP 四层架构
 
@@ -250,6 +278,9 @@ async def invoke(self, params):
 | `core/agents/builtin/` | planner / executor / reviewer 内建定义 |
 | `core/subagent/tool.py` | spawn_agent 工具实现 |
 | `core/subagent/registry.py` | BackgroundTaskRegistry — run_id → Task + Context |
+| `core/loop.py` | 模型与工具循环、剩余步数提醒、耗尽后的无工具总结 |
+| `core/tools/builtin/read_file.py` | 文件分页、安全路径检查、按截断阈值控制页长 |
+| `core/config.py` | 子任务总时限、查询等待与收尾时限配置 |
 | `core/mcp/client.py` | MCP JSON-RPC 协议交互 |
 | `core/mcp/server.py` | 连接管理与工具发现 |
 | `core/mcp/tool.py` | McpTool → BaseTool 适配器 |
@@ -261,7 +292,7 @@ async def invoke(self, params):
 | 空白名单的语义 | `[]` 和 `None` 都不额外限制候选工具；内建 `/review` 和 `/orchestrate` 均有明确白名单 |
 | reviewer 拥有 `bash` | "只读角色"不是完整操作系统级只读保证 |
 | TaskManager ≠ BackgroundTaskRegistry | planner 创建的 `task_create` 记录 ≠ 启动子 Agent |
-| 后台任务只保存在内存 | 同一 Session 可跨轮查询；没有重启恢复、并发上限、结果自动清理或独立总期限 |
+| 后台任务只保存在内存 | 同一 Session 可跨轮查询，默认 600 秒总时限；没有重启恢复、同级并发上限或结果自动清理 |
 | 角色 `model` 字段未使用 | SpawnAgent 仍复用父 provider，不自动切模型 |
 | McpTool 的 `params_model = None` | 远端 JSON Schema 未变成本地 Pydantic 校验 |
 | MCP 的支持范围 | 已识别 `result.isError` 并支持工具分页发现；仍未实现 Streamable HTTP 和完整多模态结果保留 |

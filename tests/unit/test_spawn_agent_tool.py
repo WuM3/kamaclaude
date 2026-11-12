@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from kama_claude.core.config import SubagentConfig
 from kama_claude.core.events.bus import EventBus
 from kama_claude.core.llm.types import LlmResponse, UsageStats
 from kama_claude.core.subagent.registry import BackgroundTaskRegistry
@@ -36,6 +37,9 @@ def _make_tool(
     tmp_path: Path,
     provider: Any = None,
     depth: int = 0,
+    *,
+    timeout_s: float = 600.0,
+    max_steps: int = 5,
 ) -> tuple[SpawnAgentTool, BackgroundTaskRegistry, EventBus]:
     bus = EventBus()
     registry = BackgroundTaskRegistry()
@@ -44,11 +48,12 @@ def _make_tool(
         parent_bus=bus,
         parent_run_id="parent-run-01",
         permission_manager=None,
-        max_steps=5,
+        max_steps=max_steps,
         task_registry=registry,
         runs_dir=tmp_path,
         session_id="sess-test",
         depth=depth,
+        subagent_config=SubagentConfig(run_timeout_s=timeout_s),
     )
     return tool, registry, bus
 
@@ -110,7 +115,7 @@ async def test_agent_result_pending(tmp_path: Path) -> None:
     run_id = spawn_result.content.split("run_id=")[1].split(".")[0]
 
     result_tool = AgentResultTool(registry)
-    result = await result_tool.invoke({"run_id": run_id})
+    result = await result_tool.invoke({"run_id": run_id, "wait_seconds": 0})
     assert result.content == "still running"
     assert not result.is_error
 
@@ -200,3 +205,166 @@ async def test_invalid_profile_does_not_fall_back(tmp_path: Path, role: str) -> 
     result = await tool.invoke({"description": "配置验证", "prompt": "不要执行", "subagent_type": role})
     assert result.is_error and result.error_type == "schema_error"
     provider.chat.assert_not_called()
+
+
+# 查询在 Core 内等待一次，就能取得随后完成的结果；无需父模型再次轮询。
+async def test_agent_result_waits_for_completion(tmp_path: Path) -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def chat(*args: Any, **kwargs: Any) -> LlmResponse:
+        entered.set()
+        await release.wait()
+        return LlmResponse(stop_reason="end_turn", text="waited answer")
+
+    provider = _make_provider()
+    provider.chat.side_effect = chat
+    tool, registry, _ = _make_tool(tmp_path, provider)
+    spawned = await tool.invoke({"description": "wait", "prompt": "work", "run_in_background": True})
+    run_id = spawned.content.split("run_id=")[1].split(".")[0]
+    await asyncio.wait_for(entered.wait(), 2)
+    query = asyncio.create_task(AgentResultTool(registry).invoke({"run_id": run_id}))
+    try:
+        await asyncio.sleep(0)
+        assert not query.done()
+        release.set()
+        result = await asyncio.wait_for(query, 2)
+        assert result.content == "waited answer" and not result.is_error
+        assert provider.chat.await_count == 1
+    finally:
+        query.cancel()
+        await asyncio.gather(query, return_exceptions=True)
+        await registry.cancel_all()
+
+
+@pytest.mark.parametrize("cancel_query", [False, True])
+# 等待到期和取消查询都不能杀死独立后台 Task，之后仍能正常获取结果。
+async def test_result_wait_does_not_cancel_child(tmp_path: Path, cancel_query: bool) -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def chat(*args: Any, **kwargs: Any) -> LlmResponse:
+        entered.set()
+        await release.wait()
+        return LlmResponse(stop_reason="end_turn", text="later")
+
+    provider = _make_provider()
+    provider.chat.side_effect = chat
+    tool, registry, _ = _make_tool(tmp_path, provider)
+    await tool.invoke({"description": "independent", "prompt": "work", "run_in_background": True})
+    child, context = registry.all()[0]
+    run_id = context.run_id
+    await asyncio.wait_for(entered.wait(), 2)
+    query = asyncio.create_task(AgentResultTool(registry).invoke({
+        "run_id": run_id, "wait_seconds": 90 if cancel_query else 0.01,
+    }))
+    try:
+        if cancel_query:
+            await asyncio.sleep(0)
+            query.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await query
+        else:
+            result = await asyncio.wait_for(query, 2)
+            assert result.content == "still running"
+        assert not child.done() and context.status == "running"
+        release.set()
+        await asyncio.wait_for(child, 2)
+        result = await AgentResultTool(registry).invoke({"run_id": run_id})
+        assert result.content == "later" and context.status == "success"
+    finally:
+        query.cancel()
+        await asyncio.gather(query, return_exceptions=True)
+        await registry.cancel_all()
+
+
+@pytest.mark.parametrize("background", [False, True])
+# 独立总时限对两种模式都生效，且日志记录 timeout，不能误记成成功或外部取消。
+async def test_child_deadline_has_terminal_events(tmp_path: Path, background: bool) -> None:
+    import json
+
+    cancelled = asyncio.Event()
+
+    async def never_finishes(*args: Any, **kwargs: Any) -> LlmResponse:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+        raise AssertionError("unreachable")
+
+    provider = _make_provider()
+    provider.chat.side_effect = never_finishes
+    tool, registry, _ = _make_tool(tmp_path, provider, timeout_s=0.02)
+    try:
+        result = await asyncio.wait_for(tool.invoke({
+            "description": "deadline", "prompt": "work", "run_in_background": background,
+        }), 2)
+        if background:
+            run_id = result.content.split("run_id=")[1].split(".")[0]
+            entry = registry.get(run_id)
+            assert entry is not None
+            task, context = entry
+            await asyncio.wait_for(task, 2)
+            assert not task.cancelled() and context.reason == "timeout"
+            result = await AgentResultTool(registry).invoke({"run_id": run_id})
+        assert result.is_error and result.error_type == "timeout"
+        assert "reason=timeout" in result.content and cancelled.is_set()
+        paths = list(tmp_path.glob("*/events.jsonl"))
+        assert len(paths) == 1
+        events = [json.loads(line) for line in paths[0].read_text("utf-8").splitlines()]
+        assert events[-2]["type"] == "run.finished" and events[-2]["reason"] == "timeout"
+        assert events[-1]["type"] == "subagent.finished" and events[-1]["status"] == "failed"
+    finally:
+        await registry.cancel_all()
+
+
+# 压缩时间尺度复现原来的 120 秒问题：普通工具仍超时，多轮子任务采用自己的时限。
+async def test_spawn_uses_own_timeout_but_explicit_override_wins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kama_claude.core.llm.types import ToolCallBlock
+    from kama_claude.core.tools import invocation
+    from kama_claude.core.tools.registry import ToolRegistry
+
+    async def delayed_chat(*args: Any, **kwargs: Any) -> LlmResponse:
+        await asyncio.sleep(0.03)
+        return LlmResponse(stop_reason="end_turn", text="not cut off")
+
+    provider = _make_provider()
+    provider.chat.side_effect = delayed_chat
+    tool, _, bus = _make_tool(tmp_path, provider, timeout_s=1)
+    tools = ToolRegistry()
+    tools.register(tool)
+    monkeypatch.setattr(invocation, "_DEFAULT_TIMEOUT", 0.005)
+    call = ToolCallBlock("spawn", "spawn_agent", {"description": "long", "prompt": "work"})
+    result = await invocation.invoke_tool(tools, call, bus, "parent")
+    assert not result.is_error and result.content == "not cut off"
+    other = ToolCallBlock("override", "spawn_agent", call.input)
+    result = await invocation.invoke_tool(tools, other, bus, "parent", timeout=0.005)
+    assert result.is_error and result.error_type == "timeout"
+
+
+@pytest.mark.parametrize("background", [False, True])
+# 子循环有了部分总结，也必须经前台返回/后台查询作为失败结果交回父模型。
+async def test_child_partial_summary_remains_a_failed_tool_result(
+    tmp_path: Path, background: bool,
+) -> None:
+    from kama_claude.core.llm.types import ToolCallBlock
+
+    provider = _make_provider()
+    provider.chat.side_effect = [
+        LlmResponse(stop_reason="tool_use", tool_calls=[ToolCallBlock("try", "unknown", {})]),
+        LlmResponse(stop_reason="end_turn", text="只确认了一部分，其余未完成。"),
+    ]
+    tool, registry, _ = _make_tool(tmp_path, provider, max_steps=1)
+    try:
+        result = await tool.invoke({
+            "description": "partial", "prompt": "work", "run_in_background": background,
+        })
+        if background:
+            run_id = result.content.split("run_id=")[1].split(".")[0]
+            result = await asyncio.wait_for(AgentResultTool(registry).invoke({"run_id": run_id}), 2)
+        assert result.is_error and result.error_type == "runtime_error"
+        assert "reason=exceeded_max_steps" in result.content
+        assert "只确认了一部分，其余未完成" in result.content
+        assert provider.chat.call_args_list[-1].kwargs["tool_schemas"] == []
+    finally:
+        await registry.cancel_all()

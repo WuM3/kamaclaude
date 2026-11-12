@@ -21,7 +21,7 @@
 - 怎样区分"程序运行结束"和"整个任务真正完成"？
 
 > [!NOTE]
-> 2026-11-07 核对：依据当前 `stage/s7`（HEAD `0205037`）及已有工作区改动。本文已修正原资料中落后于代码的描述。代码块是教学节选，`...` 表示省略实现；模型派发任务的例子是预期路径，本次没有发起真实模型请求或安装官方 MCP 文件服务器。
+> 2026-11-08 核对：依据当前 `stage/s7`（HEAD `fd80737`）及本次工作区改动。本文已修正原资料中落后于代码的描述，并补充实际 S7 运行排查后的四项改进（见 7.6）。代码块是教学节选，`...` 表示省略实现；模型派发任务的例子是预期路径，本次修改验证没有发起真实模型请求或安装官方 MCP 文件服务器。
 
 ## 目录
 
@@ -473,7 +473,8 @@ flowchart TD
     B --> D["后台 AgentLoop 持续运行"]
     D --> E["更新 Context 状态和结果"]
     C --> F["agent_result 查询"]
-    F --> G{"Task 已结束？"}
+    F --> W["Core 内等待，默认最多 60 秒"]
+    W --> G{"Task 已结束？"}
     G -- 否 --> H["返回 still running"]
     G -- 是 --> I["检查取消和异常"]
     I --> J["检查 Context.status，再读取 result"]
@@ -483,6 +484,9 @@ flowchart TD
 ### 7.4 查询顺序为什么重要
 
 ```python
+wait_seconds = self._default_wait_s if p.wait_seconds is None else p.wait_seconds
+if not task.done() and wait_seconds > 0:
+    await asyncio.wait({task}, timeout=wait_seconds)
 if not task.done():
     return ToolResult(content="still running")
 if task.cancelled():
@@ -497,6 +501,8 @@ return _context_result(context)
 
 未完成的 Task 调用 `exception()` 会触发 `InvalidStateError`；已取消的 Task 调用它会抛出 `CancelledError`，所以要先判断前两个状态。
 
+查询默认先在 Core 内等最多 60 秒，单次 `wait_seconds` 可取 0～90；传 0 才是立即查询。这里用 `asyncio.wait`，等待到期或查询被取消不会连带取消子 Task；不是让父模型每隔几秒再发一次请求。
+
 > [!IMPORTANT]
 > 没有 Python 异常不代表 Agent 业务成功。子 Agent 可能将 Context 标记为 `failed` 后正常返回，例如达到 max_steps。当前前台返回和 `agent_result` 都调用 `_context_result()`：仅 `status == "success"` 作为成功，其余状态返回错误和失败原因。
 
@@ -505,7 +511,7 @@ return _context_result(context)
 | 边界 | 当前实现 | 剩余边界 |
 |---|---|---|
 | 跨消息查询 | 注册表归 Session，跨 Runner 复用 | 其他 Session 使用自己的表，不可凭 run ID 直接查询 |
-| 总运行期限 | 前台受外层工具调用超时约束；后台启动很快返回 | 后台子任务没有独立总期限 |
+| 总运行期限 | 前台、后台子 Loop 共用独立总时限，默认 600 秒；超时记录 `failed / timeout` | 包含模型、工具、审批、总结，等待审批也消耗总时限；不代表无限等待 |
 | 并发数量 | 深度受限 | 没有同级并发上限和排队机制 |
 | 异常收尾 | `_run_child()` 用 finally 发布 run 和子任务结束事件，并在子 writer 关闭前完成 | 记录介质故障仍可能影响落盘 |
 | 取消与退出 | 父 Run 被取消、Session 关闭、one-shot 退出、Core 关闭时，取消并等待相关后台任务 | 普通聊天父 Run 正常结束时不取消，任务可继续 |
@@ -523,7 +529,10 @@ return _context_result(context)
 async with EventWriter(run_path / "events.jsonl", run_id=context.run_id) as writer:
     writer.subscribe(bus)
     try:
-        await loop.run(context)
+        async with asyncio.timeout(self._subagent.run_timeout_s):
+            await loop.run(context)
+    except TimeoutError:
+        context.mark_failed("timeout")
     finally:
         await bus.publish(RunFinishedEvent(...))
         await bus.publish(SubagentFinishedEvent(...))
@@ -534,6 +543,54 @@ async with EventWriter(run_path / "events.jsonl", run_id=context.run_id) as writ
 排查时仍要区分：没有落盘、没有发布、没有送达界面、任务没有完成。磁盘或连接出错时，一份日志不足以证明其他环节一定没有发生。
 
 </details>
+
+### 7.6 实际运行排查后补齐的四项行为
+
+一次旧运行中，父 Agent 多次查询仍在运行的后台任务，最终先耗尽步数；前台 executor 又被普通工具的 120 秒时限中断。另一个问题是：磁盘文件虽读出来了，交给模型的工具结果却被 S6 截断，文件尾部没有进入模型。以下是当前修改后的行为，不能用旧日志中的时间线替代本次验证结果。
+
+**一、把等待放在 Core。** 父模型提出一次 `agent_result` 后，本地查询工具默认等待最多 60 秒。若子任务第 25 秒完成，这一次调用就拿到最终结果；若 60 秒仍未完成，返回 `still running`，子任务继续。等待期间仍能处理事件和审批。依赖 planner 结果的 executor 优先用前台模式；只有独立工作才需要后台并行。
+
+**二、子任务有自己的总时限。** 调用关系是：
+
+```text
+父 Loop → invoke_tool（spawn 的外层时限默认 610 秒）
+       → SpawnAgentTool.invoke → _run_child
+                            → asyncio.timeout(600)
+                            → 子 Loop（模型 / 工具 / 审批 / 收尾）
+```
+
+前台和后台都经过 `_run_child`，所以都会受总时限约束。超时后结束子循环、记录 `reason="timeout"`，再发布结束事件。普通工具仍使用 120 秒；显式给 `invoke_tool` 传入时限仍优先。子 Loop 内的普通工具也各自保留时限，两种限制谁先到就由谁终止等待。
+
+**三、长文件分段读取，再由截断兜底。** `read_file` 新增 `offset` 和 `limit`，默认最多 3500 个字符一页。假设文件有 9000 个字符：
+
+```text
+read_file(path="source.py")
+→ [read_file offset=0 next_offset=3500 eof=false] + 第 0～3499 个字符
+read_file(path="source.py", offset=3500)
+→ [read_file offset=3500 next_offset=7000 eof=false] + 第 3500～6999 个字符
+read_file(path="source.py", offset=7000)
+→ [read_file offset=7000 next_offset=9000 eof=true] + 剩余 2000 个字符
+```
+
+每页包含元数据的总长度不超过当前 `tool_result_limit`；阈值调小时自动缩小正文，`next_offset` 按实际返回长度计算。短文件完整放得下时仍直接返回正文。offset 按 UTF-8 解码后的字符计数，保留 CRLF，避免切开中文或漏读换行；没有原来的 512 KiB 总读取上限。文件在多次调用之间应保持不变，否则位置可能改变。每页是本次工具的实际输出，日志保存的是该页；其他长工具结果仍按 S6 在请求副本上截断。
+
+**四、用尽工作步数后给阶段报告。** 每步系统说明带剩余步数，最后几步提醒收尾。`max_steps=20` 仍允许 20 轮正常工作；如果最后一轮模型直接正常回答，成功结束。如果仍需要继续，先标记 `failed / exceeded_max_steps`，再最多请求一次无工具总结，默认最多 60 秒。请求只带已有历史的文本快照，不执行任何新工具；总结写入 `context.result`，有 Session 时也追加到 thread。即使总结返回 `end_turn`，原任务仍是失败状态。总结本身异常、超时、为空或仍要求工具时，保存“未完成、未能生成阶段总结”的提示。子任务总时限先到时直接结束，不再另开收尾请求。
+
+内建 `orchestrate` 与 planner 提示词还要求默认短计划、只查必要证据，避免简单的代码分析被扩成全项目扫描。提示词是引导，真正的等待、分页、时限和状态由上述 Python 代码执行。
+
+配置放在项目 `.kama/config.toml` 或用户 `~/.kama/config.toml`，重启 Core 后生效：
+
+```toml
+[agent]
+max_steps = 20
+finalize_timeout_s = 60
+
+[subagent]
+run_timeout_s = 600
+result_wait_s = 60
+```
+
+对应环境变量是 `KAMA_MAX_STEPS`、`KAMA_FINALIZE_TIMEOUT_S`、`KAMA_SUBAGENT_TIMEOUT_S`、`KAMA_AGENT_RESULT_WAIT_S`，优先于 TOML。两个执行时限必须大于 0，查询等待可设 0～90 秒。文件页大小可通过工具参数 `limit` 调小（1～3500）；每页总输出还受当前截断阈值约束，阈值小到放不下翻页元数据时明确返回参数错误。
 
 <a id="mcp"></a>
 
@@ -680,7 +737,7 @@ python -c "import sys; print(sys.executable)"
 
 ### 9.2 本次核对范围
 
-本次阅读了 Skill、角色、父子 Loop、Session 生命周期、MCP、TUI 的可达调用路径，并完成 69 项相关内部测试，覆盖参数展开、白名单、失败状态、跨轮查询与退出清理、TUI 事件以及本地 stdio/TCP 通信。
+本次核对了 Skill、角色、父子 Loop、Session 生命周期、MCP、TUI 的可达调用路径。内部回归覆盖参数展开、白名单、失败状态、跨轮查询与退出清理、TUI 事件、本地 stdio/TCP 通信，并新增查询等待与取消、前后台总时限、Unicode/CRLF 分页、父子页长预算传递、步数用尽后的部分总结验证。
 
 内部测试不能证明真实模型一定遵循三角色流程，也不能证明当前发布的任意外部 MCP 包都兼容。下面给出的才是使用真实入口和 Provider 的手动运行方法，预期结果尚需实际模型请求确认。
 
@@ -795,7 +852,7 @@ S7 将工作流配置、角色执行和外部工具接入组合到同一套 Agen
 |---|---|
 | Skill 提示词与白名单、实际 system 参数展开 | 可验证的阶段推进、更完整的配置格式支持 |
 | 独立子上下文 | 显式上下文传递、角色语言约束、工作区隔离 |
-| Session 级后台任务、跨轮查询、取消与终态检查 | 并发上限、总期限、结果保留与重启恢复 |
+| Session 级后台任务、跨轮等待查询、独立总时限、取消与终态检查 | 同级并发上限、结果保留与重启恢复 |
 | 事件桥、子日志收尾、TUI 父子流展示 | 完整 token 汇总、记录或推送失败时的处理 |
 | MCP 工具适配 | 官方 SDK、Streamable HTTP、结构化结果、合理重试 |
 
