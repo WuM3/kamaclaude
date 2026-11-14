@@ -3,12 +3,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 
-from kama_claude.core.bus.events import RunFinishedEvent, RunStartedEvent
+from kama_claude.core.bus.events import RunFinishedEvent, RunInterruptedEvent, RunStartedEvent
 from kama_claude.core.compact.compactor import Compactor
 from kama_claude.core.config import KamaConfig
 from kama_claude.core.context import ExecutionContext
@@ -20,7 +21,15 @@ from kama_claude.core.loop import AgentLoop
 from kama_claude.core.mcp.server import McpServerManager
 from kama_claude.core.memory.loader import load_context_file
 from kama_claude.core.permissions.manager import PermissionManager
+from kama_claude.core.persistence.database import StorageError
+from kama_claude.core.persistence.journal import (
+    RecoveryRequired,
+    RunJournal,
+    recover_run,
+    restore_context,
+)
 from kama_claude.core.runs import RUNS_DIR, new_run_id
+from kama_claude.core.runtime import execution_directory, project_path
 from kama_claude.core.session.model import Session
 from kama_claude.core.session.store import SessionStore
 from kama_claude.core.subagent.registry import BackgroundTaskRegistry
@@ -31,6 +40,7 @@ from kama_claude.core.tools.builtin import (
     ListDirTool,
     NoteSaveTool,
     ReadFileTool,
+    ShellTool,
     TaskCreateTool,
     TaskGetTool,
     TaskListTool,
@@ -69,7 +79,7 @@ class AgentRunner:
         permission_manager: PermissionManager | None = None,
         mcp_manager: McpServerManager | None = None,
     ) -> None:
-        self._config = config
+        self._config = deepcopy(config)
         self._bus = bus
         self._provider = provider
         self._extra_handlers: list[EventHandler] = extra_handlers or []
@@ -92,17 +102,41 @@ class AgentRunner:
         child_runs_dir: Path | None = None,
         session_id: str = "",
         tool_whitelist: list[str] | None = None,
+        journal: RunJournal | None = None,
     ) -> ToolRegistry:
         allowed: set[str] | None = set(tool_whitelist) if tool_whitelist else None
 
         def _ok(name: str) -> bool:
             return allowed is None or name in allowed
 
-        registry = ToolRegistry()
+        # 把 Runner 已创建的 Journal 交给工具表，供 Loop 和 invoke_tool 共用；这里没有让模型选择。
+        registry = ToolRegistry(journal=journal)
+        if journal is not None and session is not None and store is not None:
+
+            async def resume_background(child_id: str) -> None:
+                row = journal.db.get_run(child_id)
+                if row is None or row["session_id"] != session.id:
+                    raise RecoveryRequired("child does not belong to this Session")
+                claimed = await recover_run(journal.db, child_id)
+                if claimed["status"] != "running":
+                    raise RecoveryRequired(
+                        f"child {child_id} is paused; resolve its unknown tool first"
+                    )
+                await self.resume_child(row, session, store, self._task_registry, background=True)
+
+            self._task_registry.resumer = resume_background
         for t in [
             ReadFileTool(max_output_chars=self._config.compaction.tool_result_limit),
-            BashTool(), WriteFileTool(), ListDirTool(),
+            BashTool(),
+            ShellTool(),
+            WriteFileTool(),
+            ListDirTool(),
         ]:
+            if isinstance(t, BashTool) and t.name == "bash":
+                try:
+                    t._find_bash()
+                except FileNotFoundError:
+                    continue
             if _ok(t.name):
                 registry.register(t)
         for t in [
@@ -143,17 +177,56 @@ class AgentRunner:
                         mcp_tools=list(self._mcp_manager.get_tools())
                         if self._mcp_manager is not None
                         else None,
+                        journal=journal,
                     )
                 )
             if _ok("agent_result"):
-                registry.register(AgentResultTool(
-                    self._task_registry, default_wait_s=self._config.subagent.result_wait_s
-                ))
+                registry.register(
+                    AgentResultTool(
+                        self._task_registry, default_wait_s=self._config.subagent.result_wait_s
+                    )
+                )
         if self._mcp_manager is not None:
             for mcp_tool in self._mcp_manager.get_tools():
                 if _ok(mcp_tool.name):
                     registry.register(mcp_tool)
         return registry
+
+    async def resume_child(
+        self,
+        row: dict[str, object],
+        session: Session,
+        store: SessionStore,
+        tasks: BackgroundTaskRegistry,
+        *,
+        background: bool = False,
+    ) -> None:
+        assert store.db is not None
+        saved = store.db.get_run(str(row["id"]))
+        assert saved is not None
+        meta = saved["metadata"]
+        provider = self._provider or AnthropicProvider(
+            meta.get("model") or self._config.llm.default_model
+        )
+        parent = RunJournal(store.db, session.id, str(saved["parent_run_id"]))
+        tool = SpawnAgentTool(
+            provider,
+            self._bus or EventBus(),
+            str(saved["parent_run_id"]),
+            self._permission_manager,
+            saved["checkpoint"]["context"]["max_steps"],
+            tasks,
+            store.runs_dir(session.id),
+            session.id,
+            depth=meta["depth"],
+            journal=parent,
+            mcp_tools=list(self._mcp_manager.get_tools()) if self._mcp_manager else [],
+        )
+        token = execution_directory.set(Path(session.project_dir))
+        try:
+            await tool.resume_existing(saved, background=background)
+        finally:
+            execution_directory.reset(token)
 
     # 返回 S3 的最终文字摘要，同时保留 run 返回完整上下文的既有接口
     async def run_and_capture(
@@ -168,6 +241,7 @@ class AgentRunner:
         background_tasks: BackgroundTaskRegistry | None = None,
         skill_name: str | None = None,
         skill_arguments: str = "",
+        resume: bool = False,
     ) -> RunOutcome:
         # 本方法负责把完整上下文整理成运行结果；读历史、准备工具都在下面的 run() 中。
         context = await self.run(
@@ -180,6 +254,7 @@ class AgentRunner:
             background_tasks=background_tasks,
             skill_name=skill_name,
             skill_arguments=skill_arguments,
+            resume=resume,
         )
         return RunOutcome(status=context.status, result=context.result, reason=context.reason)
 
@@ -196,22 +271,78 @@ class AgentRunner:
         background_tasks: BackgroundTaskRegistry | None = None,
         skill_name: str | None = None,
         skill_arguments: str = "",
+        resume: bool = False,
+    ) -> ExecutionContext:
+        directory = Path(session.project_dir) if session is not None else Path.cwd()
+        if not directory.is_dir():
+            raise RecoveryRequired("the Session project directory no longer exists")
+        directory_token = execution_directory.set(directory)
+        try:
+            return await self._run_in_directory(
+                goal,
+                run_id=run_id,
+                session=session,
+                store=store,
+                system_prompt_override=system_prompt_override,
+                tool_whitelist=tool_whitelist,
+                background_tasks=background_tasks,
+                skill_name=skill_name,
+                skill_arguments=skill_arguments,
+                resume=resume,
+            )
+        finally:
+            execution_directory.reset(directory_token)
+
+    async def _run_in_directory(
+        self,
+        goal: str,
+        *,
+        run_id: str | None = None,
+        session: Session | None = None,
+        store: SessionStore | None = None,
+        system_prompt_override: str | None = None,
+        tool_whitelist: list[str] | None = None,
+        background_tasks: BackgroundTaskRegistry | None = None,
+        skill_name: str | None = None,
+        skill_arguments: str = "",
+        resume: bool = False,
     ) -> ExecutionContext:
         if (session is None) != (store is None):
             raise ValueError("session and store must be supplied together")
         self._task_registry = background_tasks or BackgroundTaskRegistry()
         run_id = run_id or new_run_id()
+        # 正常 Core 传入带 SQLite 的 Store，自动为本 Run 建 Journal；用户不需要手动开启它。
+        journal = (
+            RunJournal(store.db, session.id, run_id)
+            if store is not None and store.db is not None and session is not None
+            else None
+        )
+        saved_run = (
+            store.db.get_run(run_id)
+            if journal is not None and store is not None and store.db
+            else None
+        )
+        metadata = saved_run["metadata"] if resume and saved_run else {}
+        if resume:
+            # 恢复沿用原 Run 保存的工具范围和压缩配置，不能被当前配置悄悄改变。
+            tool_whitelist = metadata.get("tool_names", metadata.get("tool_whitelist"))
+            from kama_claude.core.config import CompactionConfig, SubagentConfig
+
+            self._config.compaction = CompactionConfig(**metadata.get("compaction", {}))
+            self._config.subagent = SubagentConfig(**metadata.get("subagent", {}))
         if session is not None and store is not None:
             run_path = store.runs_dir(session.id) / run_id
             # Manager 已先写入本轮 user 消息，所以 history 含“旧记录 + 当前这条问题”。
             # 这里不要再把 goal 追加一次。notes 是本轮开始时的快照，下一轮才重新读文件。
-            history = store.read_messages(
+            # 数据库只读 active=1 的消息，可能包含摘要；下面再放进本次 context.messages。
+            history = await store.async_call(
+                "read_messages",
                 session.id,
                 limit=self._config.compaction.tool_result_limit,
                 keep=self._config.compaction.tool_result_keep,
                 truncate=False,
             )
-            notes = store.read_notes(session.id)
+            notes = await store.async_call("read_notes", session.id)
         else:
             run_path = self._runs_dir / run_id
             history, notes = [], ""
@@ -233,16 +364,23 @@ class AgentRunner:
             global_context=load_context_file(
                 Path(os.environ.get("KAMA_GLOBAL_CONTEXT_FILE", "~/.kama/context.md")).expanduser()
             ),
-            project_context=load_context_file(Path(".kama/context.md")),
+            project_context=load_context_file(project_path(".kama/context.md")),
         )
+        if resume:
+            if journal is None or not journal.state:
+                raise RecoveryRequired("run has no checkpoint")
+            # 继续原任务要用保存的完整 Context，包括 step、thinking 和工具结果；
+            # 不能只拿最后一句用户输入重新初始化，否则会丢进度或重置预算。
+            context = restore_context(journal.state["context"])
         on_messages = (
             # partial 先填好会话 ID 和 Run ID，返回一个待调用的函数，此刻还没写入消息。
             # Loop 之后调用 on_messages(new_messages)，才会进入同一个 Store 的 append_messages。
             partial(store.append_messages, session.id, run_id=run_id)
-            if session is not None and store is not None
+            if session is not None and store is not None and journal is None
             else None
         )
 
+        # events.jsonl 继续记录运行过程；下一轮聊天读的历史和恢复进度则以 SQLite 为准。
         async with EventWriter(run_path / "events.jsonl", run_id=run_id) as writer:
             writer.subscribe(bus)
             await bus.publish(RunStartedEvent(run_id=run_id, goal=goal, ts=_now()))
@@ -260,9 +398,10 @@ class AgentRunner:
                 )
 
             cancelled = False
+            storage_failed = False
             try:
                 provider: LLMProvider = self._provider or AnthropicProvider(
-                    self._config.llm.default_model
+                    metadata.get("model", self._config.llm.default_model)
                 )
                 if self._trace is not None:
                     provider = TracingProvider(
@@ -287,12 +426,42 @@ class AgentRunner:
                     else self._runs_dir,
                     session_id=session.id if session is not None else "",
                     tool_whitelist=tool_whitelist,
+                    journal=journal,
                 )
+                if journal is not None:
+                    # 本次新建的 Registry 持有实际工具对象；先核验原 Run 所需工具是否仍可用，
+                    # 再把可序列化的配置交给 Journal，不保存 Provider、socket 或 API 密钥。
+                    if resume and set(metadata.get("tool_names", [])) - {
+                        str(t["name"]) for t in registry.tool_schemas()
+                    }:
+                        raise RecoveryRequired(
+                            "required tools/MCP server unavailable; reconnect before resume"
+                        )
+                    await journal.initialize(
+                        context,
+                        metadata
+                        or {
+                            "goal": goal,
+                            "model": self._config.llm.default_model,
+                            "tool_whitelist": tool_whitelist,
+                            "tool_names": [t["name"] for t in registry.tool_schemas()],
+                            "compaction": asdict(self._config.compaction),
+                            "subagent": asdict(self._config.subagent),
+                            "finalize_timeout_s": self._config.agent.finalize_timeout_s,
+                            "skill_name": skill_name,
+                            "skill_arguments": skill_arguments,
+                        },
+                    )
+                # 本轮用户问题到这里才创建 Loop；同一 Session 的下一条新问题会另建一个。
                 loop = AgentLoop(
                     provider,
                     registry,
                     bus,
                     on_messages=on_messages,
+                    # 实例和恢复版本进入审批令牌，旧窗口的批准不能放行重启后的执行。
+                    permission_namespace=f"{journal.db.instance_id}/{run_id}/{journal.version}"
+                    if journal
+                    else "",
                     permission_manager=self._permission_manager,
                     session_id=session.id if session is not None else "",
                     compactor=Compactor(
@@ -303,11 +472,15 @@ class AgentRunner:
                         session.id if session is not None else "",
                         tool_result_limit=self._config.compaction.tool_result_limit,
                         tool_result_keep=self._config.compaction.tool_result_keep,
+                        # Compactor 先用摘要替换 messages，再调用这里保存；保存后不再追加一次摘要。
+                        persist=(lambda ctx: journal.save(ctx, "compacted")) if journal else None,
                     ),
                     compact_threshold=self._config.compaction.auto_threshold,
                     tool_result_limit=self._config.compaction.tool_result_limit,
                     tool_result_keep=self._config.compaction.tool_result_keep,
-                    finalize_timeout_s=self._config.agent.finalize_timeout_s,
+                    finalize_timeout_s=metadata.get(
+                        "finalize_timeout_s", self._config.agent.finalize_timeout_s
+                    ),
                 )
                 # 把注册表交给 AgentLoop，后续每轮按工具名称取出已有对象调用。
 
@@ -320,6 +493,14 @@ class AgentRunner:
                 await self._task_registry.cancel_all()
                 if not context.is_done():
                     context.mark_failed("cancelled")
+            except RecoveryRequired as exc:
+                context.status, context.reason = "paused", str(exc)
+                if journal is not None:
+                    await journal.pause(str(exc))
+            except StorageError:
+                # 可靠存储失败就停止推进；finally 也不能伪造一个已确认的结束事件。
+                storage_failed = True
+                raise
             except SystemExit as exc:
                 logger.error("Agent configuration failed: %s", exc)
                 context.mark_failed("config_error")
@@ -327,15 +508,25 @@ class AgentRunner:
                 logger.exception("Agent loop failed")
                 context.mark_failed("runtime_error")
             finally:
-                await bus.publish(
-                    RunFinishedEvent(
+                event: RunFinishedEvent | RunInterruptedEvent = RunFinishedEvent(
+                    run_id=run_id,
+                    status=context.status,
+                    reason=context.reason,
+                    steps=context.step,
+                    ts=_now(),
+                )
+                if context.status == "paused":
+                    event = RunInterruptedEvent(
                         run_id=run_id,
-                        status=context.status,
-                        reason=context.reason,
+                        reason=context.reason or "recovery required",
                         steps=context.step,
                         ts=_now(),
                     )
-                )
+                if not storage_failed:
+                    if journal is not None and context.status != "paused":
+                        # Run 终态和结束事件先一起提交，再让 Bus 通知日志及客户端。
+                        await journal.save(context, "finished", events=[event], terminal=True)
+                    await bus.publish(event)
                 if background_tasks is None:
                     # 独立 Runner 没有会话托管后台任务，退出前必须收走它们。
                     await self._task_registry.cancel_all()

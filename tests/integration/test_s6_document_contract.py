@@ -24,7 +24,9 @@ from tests.integration.test_s4_merge_contract import session_core as session_cor
 # 功能：真实 Bash 输出按配置截断模型副本；自动摘要只改内存，原始输出及最终回复完整落盘
 # 设计：S7 的 read_file 已分页，改用 cat 产生长输出，继续检验 S6 的通用截断与自动压缩
 async def test_runner_layers_budget_and_auto_compaction(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, threshold: float,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    threshold: float,
 ) -> None:
     monkeypatch.chdir(tmp_path)
     global_file = tmp_path / "global-context.md"
@@ -49,13 +51,19 @@ async def test_runner_layers_budget_and_auto_compaction(
                 compact_calls.append(messages)
                 assert "关键结果 alpha" in str(messages) and "chars omitted" in str(messages)
                 assert tool_schemas == []
-                return LlmResponse(stop_reason="end_turn", text="目标继续：已读文件，关键结果 alpha。")
+                return LlmResponse(
+                    stop_reason="end_turn", text="目标继续：已读文件，关键结果 alpha。"
+                )
             assert "全局偏好" in system and "项目约定" in system and "会话笔记" in system
             assert "全局偏好" not in str(messages)
             if step == 1:
-                return LlmResponse(stop_reason="tool_use", tool_calls=[
-                    ToolCallBlock("read", "bash", {"command": "cat large.txt"}),
-                ], usage=UsageStats(input_tokens=180_000, output_tokens=10, context_pct=0.9))
+                return LlmResponse(
+                    stop_reason="tool_use",
+                    tool_calls=[
+                        ToolCallBlock("read", "bash", {"command": "cat large.txt"}),
+                    ],
+                    usage=UsageStats(input_tokens=180_000, output_tokens=10, context_pct=0.9),
+                )
             if threshold:
                 assert len(messages) == 2 and "关键结果 alpha" in str(messages)
             else:
@@ -64,9 +72,13 @@ async def test_runner_layers_budget_and_auto_compaction(
                 assert "END" not in result
             return LlmResponse(stop_reason="end_turn", text="最终答复")
 
-    config = KamaConfig(compaction=CompactionConfig(
-        auto_threshold=threshold, tool_result_limit=100, tool_result_keep=40,
-    ))
+    config = KamaConfig(
+        compaction=CompactionConfig(
+            auto_threshold=threshold,
+            tool_result_limit=100,
+            tool_result_keep=40,
+        )
+    )
     bus = EventBus()
     bus.subscribe(collect)
     manager = SessionManager(store, lambda: AgentRunner(config, bus=bus, provider=Model()), bus)
@@ -82,7 +94,11 @@ async def test_runner_layers_budget_and_auto_compaction(
     assert len(compact_calls) == bool(threshold)
     types = [event.type for event in events]
     if threshold:
-        assert types.index("tool.call_finished") < types.index("context.compacted") < types.index("step.finished")
+        assert (
+            types.index("tool.call_finished")
+            < types.index("context.compacted")
+            < types.index("step.finished")
+        )
         assert list(path.parent.glob("summary_*.md"))
     assert not list(path.parent.glob("thread_*.jsonl.bak"))
 
@@ -90,7 +106,8 @@ async def test_runner_layers_budget_and_auto_compaction(
 # 功能：TUI 只将精确的 /compact 当作命令，真实 RPC 锁住会话，成功后留下备份与两条摘要
 # 设计：保留真实 Core、TCP、Textual 和 Store，只替换外部模型，并在摘要等待期间验证并发拒绝
 async def test_tui_manual_compact_exact_match_backup_and_busy(
-    session_core: tuple[CoreApp, int], monkeypatch: pytest.MonkeyPatch,
+    session_core: tuple[CoreApp, int],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     core, port = session_core
     entered, release = asyncio.Event(), asyncio.Event()
@@ -113,10 +130,7 @@ async def test_tui_manual_compact_exact_match_backup_and_busy(
     app = KamaTuiApp("127.0.0.1", port)
     try:
         async with app.run_test(size=(100, 35)) as pilot:
-            for _ in range(100):
-                if app._client is not None:
-                    break
-                await pilot.pause(0.01)
+            await asyncio.wait_for(app._connected.wait(), 10)
             assert app._session_id is not None
             sid = app._session_id
             manager = core._session_manager()
@@ -127,13 +141,11 @@ async def test_tui_manual_compact_exact_match_backup_and_busy(
             prompt = app.query_one("#prompt", ChatTextArea)
             prompt.text = "/compact extra"
             await pilot.press("enter")
-            for _ in range(100):
-                if not app._busy:
-                    break
-                await pilot.pause(0.01)
+            assert app._send_task is not None
+            await asyncio.wait_for(app._send_task, 10)
+            await pilot.pause(0.1)
             assert normal_goals == ["/compact extra"]
-            path = store.session_dir(sid) / "thread.jsonl"
-            original = path.read_bytes()
+            original = store.read_messages(sid, truncate=False)
             prompt.text = "/compact"
             await pilot.press("enter")
             await asyncio.wait_for(entered.wait(), 3)
@@ -151,11 +163,20 @@ async def test_tui_manual_compact_exact_match_backup_and_busy(
             await asyncio.wait_for(app._compact_task, 3)
             await pilot.pause()
             assert not app._compacting and not prompt.disabled and not prompt.read_only
-            backups = list(path.parent.glob("thread_*.jsonl.bak"))
-            assert len(backups) == 1 and backups[0].read_bytes() == original
+            assert store.db is not None
+            archived = store.db.call(
+                lambda c: c.execute(
+                    "SELECT role,content FROM messages WHERE channel=? AND active=0 ORDER BY seq",
+                    (sid,),
+                ).fetchall()
+            )
+            assert [{"role": r[0], "content": json.loads(r[1])} for r in archived] == original
             messages = store.read_messages(sid)
             assert len(messages) == 2 and "已总结" in messages[0]["content"]
-            assert not list(path.parent.glob("summary_*.md"))
+            assert (
+                store.db.call(lambda c: c.execute("SELECT COUNT(*) FROM summaries").fetchone()[0])
+                == 1
+            )
     finally:
         release.set()
 
@@ -176,17 +197,13 @@ async def test_quit_while_compacting_preserves_thread(
 
     app = KamaTuiApp("127.0.0.1", port)
     async with app.run_test(size=(100, 35)) as pilot:
-        for _ in range(100):
-            if app._client is not None:
-                break
-            await pilot.pause(0.01)
+        await asyncio.wait_for(app._connected.wait(), 10)
         assert app._session_id is not None
         sid = app._session_id
         manager = core._session_manager()
         manager._provider = WaitingSummary()
         manager._store.append_message(sid, "user", "需要保留的历史" * 500)
-        path = manager._store.session_dir(sid) / "thread.jsonl"
-        original = path.read_bytes()
+        original = manager._store.read_messages(sid, truncate=False)
         app.query_one("#prompt", ChatTextArea).text = "/compact"
         await pilot.press("enter")
         await asyncio.wait_for(entered.wait(), 3)
@@ -199,5 +216,9 @@ async def test_quit_while_compacting_preserves_thread(
     assert app._compact_task is not None and app._compact_task.done()
     if not app._compact_task.cancelled():
         assert app._compact_task.exception() is None
-    assert path.read_bytes() == original
-    assert not list(path.parent.glob("thread_*.jsonl.bak"))
+    assert manager._store.read_messages(sid, truncate=False) == original
+    assert manager._store.db is not None
+    assert (
+        manager._store.db.call(lambda c: c.execute("SELECT COUNT(*) FROM summaries").fetchone()[0])
+        == 0
+    )

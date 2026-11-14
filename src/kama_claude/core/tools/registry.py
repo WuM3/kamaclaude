@@ -4,6 +4,12 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from copy import deepcopy
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+from pydantic import BaseModel
+
+if TYPE_CHECKING:
+    from kama_claude.core.persistence.journal import RunJournal
 
 from kama_claude.core.llm.types import ToolCallBlock
 from kama_claude.core.tools.base import BaseTool, ToolResult
@@ -21,13 +27,16 @@ class _Invocation:
 
 
 class ToolRegistry:
-    def __init__(self) -> None:
+    def __init__(self, *, journal: RunJournal | None = None) -> None:
         self._tools: dict[str, BaseTool] = {}
         self._invocations: dict[tuple[str, str], _Invocation] = {}
+        # 这里只保存 Runner 传来的对象；Loop 用它保存本 Run 做到哪，模型不能把它当工具调用。
+        self.journal = journal
+        self.result_events: dict[str, list[BaseModel]] = {}
 
     # Runner 每轮新建 Registry；(run_id, tool_use_id) 是本轮工具调用的幂等键。
     # 同一个请求重复进入时，共用正在执行的 Task 或已完成结果，不再次审批、写文件或创建任务。
-    # 这只是进程内保护，不承诺进程崩溃后的恢复。
+    # 本方法只负责进程内保护；跨重启的状态和结果由 invoke_tool 调用 journal.previous 核对。
     async def invoke_once(
         self,
         run_id: str,
@@ -37,6 +46,7 @@ class ToolRegistry:
         key = (run_id, tool_call.id)
         previous = self._invocations.get(key)
         if previous is None:
+
             async def execute() -> ToolResult:
                 return await invoke()
 

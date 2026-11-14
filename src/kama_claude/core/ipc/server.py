@@ -24,6 +24,7 @@ from kama_claude.core.ipc.protocol import (
     JsonRpcSuccess,
     make_error,
 )
+from kama_claude.core.persistence.database import StorageError
 from kama_claude.core.trace.record import TraceRecord
 from kama_claude.core.trace.writer import TraceWriter
 
@@ -63,6 +64,7 @@ class SocketServer:
 
     # 注册一个方法名对应的命令处理函数
     def register(self, method: str, handler: CommandHandler) -> None:
+        # CoreApp 传入名字和方法；这里只存下，例如 session.send_message → _session_send_handler。
         self._handlers[method] = handler
 
     # 启动 TCP 服务器；若端口已被占用则退出进程
@@ -77,8 +79,8 @@ class SocketServer:
 
         # 真正启动监听
         self._closing = False
-        # 登记的是新连接回调；TUI connect() 建立连接后，asyncio 才调用 _handle_connection。
-        # reader/writer 由 asyncio 为该连接提供，不是发送端 write() 直接调用接收端方法。
+        # 告诉 asyncio：TUI/CLI 连上这个端口后，调用 _handle_connection(reader, writer)。
+        # reader/writer 由 asyncio 提供；发送端 write() 不会直接调用 Core 中的 Python 函数。
         self._server = await asyncio.start_server(
             self._handle_connection,
             host=self._host,
@@ -157,7 +159,8 @@ class SocketServer:
         try:
             while True:
                 try:
-                    # 一行是一条应用层 JSON-RPC 消息，不等于一个 TCP 包；换行由发送端 _write 添加。
+                    # 没收到完整一行就等在这里；TUI 的 _write 发来带换行的请求后，返回这一行字节。
+                    # 这是实际接收请求的位置；一行不等于一个 TCP 包，后面才解析和检查内容。
                     line = await reader.readline()
                 except ValueError:
                     await self._send(writer, make_error(None, INVALID_REQUEST, "Request too large"))
@@ -178,13 +181,14 @@ class SocketServer:
     # 解析单行 JSON-RPC 请求并调用对应 handler，将结果或错误写回客户端
     async def _handle_line(self, line: bytes, writer: asyncio.StreamWriter) -> None:
         try:
+            # line 已由 _read_loop 收到；此处只把收到的 JSON 字节转成字典。
             raw: Any = json.loads(line)
         except (json.JSONDecodeError, UnicodeDecodeError) as e:
             await self._send(writer, make_error(None, PARSE_ERROR, f"Parse error: {e}"))
             return
 
         try:
-            # req 是 Core 根据收到的 JSON 新建的对象；跨连接传来的是字节，不是 Python 对象。
+            # 数据早已收到；这里只检查 method、params 等字段，并构造 req，绝不负责等网络数据。
             req = JsonRpcRequest.model_validate(raw)
         except ValidationError as e:
             await self._send(writer, make_error(None, INVALID_REQUEST, "Invalid Request", str(e)))
@@ -202,7 +206,7 @@ class SocketServer:
                 )
             )
 
-        # 例如 method="session.send_message"，取回 CoreApp.run 预先登记的 _session_send_handler。
+        # req.method 来自 TUI 的 send_command 第一个参数；按名字取回启动时登记的 CoreApp 方法。
         handler = self._handlers.get(req.method)
         if handler is None:
             await self._send(
@@ -213,7 +217,7 @@ class SocketServer:
 
         _writer_var.set(writer)
         try:
-            # 此时才调用取回的方法；传入 params 字典，由它继续启动 SessionManager.send_message。
+            # 此时才调用：本例进入 CoreApp._session_send_handler，再到 SessionManager.send_message。
             result = await handler(req.params)
         except IpcError as exc:
             await self._send(writer, make_error(req.id, exc.code, exc.message))
@@ -226,6 +230,10 @@ class SocketServer:
                 writer,
                 make_error(req.id, INVALID_PARAMS, "Invalid params", str(e)),
             )
+            return
+        except StorageError as exc:
+            logger.error("durable storage unavailable: %s", exc)
+            await self._send(writer, make_error(req.id, -32030, str(exc)))
             return
         except Exception as e:
             logger.exception("handler %s raised: %s", req.method, e)

@@ -13,6 +13,7 @@ class ExecutionContext:
     session_notes: str = ""
     global_context: str = ""
     project_context: str = ""
+    # 本次 Run 在内存里使用的消息；Loop 会先修改它，再通过 Journal 保存到数据库。
     messages: list[dict[str, Any]] = field(default_factory=list)
     step: int = 0
     status: str = "running"  # "running" | "success" | "failed"
@@ -30,6 +31,7 @@ class ExecutionContext:
 
     # 返回当前 run 的 system prompt，必要时注入 session notes
     def system_prompt(self, base: str) -> str:
+        # Runner 读入 notes.md、全局/项目 context.md 后，在这里拼成随模型请求发送的文字。
         parts = [self.system_prompt_override or base]
         if self.global_context.strip():
             parts.append("\n\n## Global Context\n" + self.global_context.strip())
@@ -45,6 +47,7 @@ class ExecutionContext:
 
     # 将 LLM 响应的 content blocks 追加为 assistant 消息
     def add_assistant_message(self, content: list[Any]) -> None:
+        # 这里只加到内存；返回 Loop 后由 journal.save 保存，不会存完再重复加入一次。
         self.messages.append({"role": "assistant", "content": content})
 
     # 将工具调用结果追加为 user 消息；同一步的多个结果共享同一条消息

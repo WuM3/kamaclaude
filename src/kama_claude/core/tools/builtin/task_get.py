@@ -14,6 +14,7 @@ class TaskGetParams(BaseModel):
 
 
 class TaskGetTool(BaseTool):
+    recovery_safe = True
     params_model = TaskGetParams
     retry_safe = True
     name = "task_get"

@@ -63,6 +63,7 @@ class PermissionManager:
     # 对工具名 + 参数执行 4 层静态评估，不挂起
     def evaluate(self, tool_name: str, params: dict[str, Any]) -> PermissionDecision:
         from kama_claude.core.permissions.policy import evaluate
+
         # 显式传入的策略表就是完整配置；未登记工具统一 ASK，与 check_and_wait 保持一致。
         policy = self._policies.get(tool_name, ToolPolicy(default=PermissionDecision.ASK))
         return evaluate(tool_name, params, policy)
@@ -76,7 +77,8 @@ class PermissionManager:
         session_id: str,
         event_emitter: Callable[[dict[str, Any]], Awaitable[None]],
     ) -> tuple[bool, str]:
-        command = str(params.get("command", "")) if tool_name == "bash" else ""
+        command = str(params.get("command", "")) if tool_name in ("bash", "shell") else ""
+
         policy = self._policies.get(tool_name)
 
         # Tier 1: deny_patterns（bash only，不可被缓存绕过）
@@ -101,7 +103,9 @@ class PermissionManager:
             if tool_name in self._persistent_always:
                 cached = self._persistent_always[tool_name]
                 logger.debug(
-                    "permission: persistent cache hit tool=%s decision=%s", tool_name, cached,
+                    "permission: persistent cache hit tool=%s decision=%s",
+                    tool_name,
+                    cached,
                 )
                 return cached == "allow", f"auto_{cached}"
 
@@ -163,6 +167,9 @@ class PermissionManager:
                 future.cancel()
 
     # 处理客户端返回的审批决策，resolve 对应 Future
+    def pending(self, session_id: str) -> list[str]:
+        return [key for key, request in self._pending.items() if request.session_id == session_id]
+
     def respond(self, tool_use_id: str, decision: str) -> None:
         if decision not in {"allow_once", "always_allow", "deny_once", "always_deny"}:
             raise ValueError(f"invalid permission decision: {decision}")
@@ -181,7 +188,9 @@ class PermissionManager:
             self._persistent_always[tool_name] = "allow"
             logger.info(
                 "permission: always allow tool=%s policy_file=%s persistent=%s",
-                tool_name, self._policy_file, self._persistent_always,
+                tool_name,
+                self._policy_file,
+                self._persistent_always,
             )
             if self._policy_file is not None:
                 try:
@@ -189,7 +198,8 @@ class PermissionManager:
                     logger.info("permission: policy.toml written path=%s", self._policy_file)
                 except Exception:
                     logger.exception(
-                        "permission: failed to write policy.toml path=%s", self._policy_file,
+                        "permission: failed to write policy.toml path=%s",
+                        self._policy_file,
                     )
             else:
                 logger.warning("permission: policy_file is None, skipping persistence")
@@ -198,7 +208,9 @@ class PermissionManager:
             self._persistent_always[tool_name] = "deny"
             logger.info(
                 "permission: always deny tool=%s policy_file=%s persistent=%s",
-                tool_name, self._policy_file, self._persistent_always,
+                tool_name,
+                self._policy_file,
+                self._persistent_always,
             )
             if self._policy_file is not None:
                 try:
@@ -206,7 +218,8 @@ class PermissionManager:
                     logger.info("permission: policy.toml written path=%s", self._policy_file)
                 except Exception:
                     logger.exception(
-                        "permission: failed to write policy.toml path=%s", self._policy_file,
+                        "permission: failed to write policy.toml path=%s",
+                        self._policy_file,
                     )
             else:
                 logger.warning("permission: policy_file is None, skipping persistence")
@@ -214,14 +227,9 @@ class PermissionManager:
 
     # 客户端断连时拒绝该 session 所有待审批请求，防止 Future 永久挂起
     def cancel_session(self, session_id: str, reason: str = "client_disconnected") -> None:
-        to_cancel = [
-            uid for uid, req in self._pending.items()
-            if req.session_id == session_id
-        ]
+        to_cancel = [uid for uid, req in self._pending.items() if req.session_id == session_id]
         for uid in to_cancel:
             req = self._pending.pop(uid)
             if not req.future.done():
-                logger.debug(
-                    "permission: cancel pending tool_use_id=%s reason=%s", uid, reason
-                )
+                logger.debug("permission: cancel pending tool_use_id=%s reason=%s", uid, reason)
                 req.future.set_result("deny_once")

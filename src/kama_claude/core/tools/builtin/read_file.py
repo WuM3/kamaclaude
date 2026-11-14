@@ -5,6 +5,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from kama_claude.core.runtime import project_directory
 from kama_claude.core.tools.base import BaseTool, ToolResult
 
 _DEFAULT_PAGE_CHARS = 3_500
@@ -19,7 +20,7 @@ class ReadFileParams(BaseModel):
 
 
 def _read_page(relative_path: Path, offset: int, limit: int) -> tuple[str, bool, int]:
-    root = Path.cwd().resolve()
+    root = project_directory().resolve()
     path = (root / relative_path).resolve()
     if not path.is_relative_to(root):
         raise PermissionError(f"path escapes current working directory: {relative_path}")
@@ -42,6 +43,7 @@ def _page_header(offset: int, next_offset: int, eof: bool) -> str:
 
 class ReadFileTool(BaseTool):
     retry_safe = True
+    recovery_safe = True
     params_model = ReadFileParams
     name = "read_file"
     description = (
@@ -60,11 +62,14 @@ class ReadFileTool(BaseTool):
                 "description": "Relative path to the file (relative to current working directory).",
             },
             "offset": {
-                "type": "integer", "minimum": 0,
+                "type": "integer",
+                "minimum": 0,
                 "description": "Character offset (default 0); use the previous page's next_offset.",
             },
             "limit": {
-                "type": "integer", "minimum": 1, "maximum": _DEFAULT_PAGE_CHARS,
+                "type": "integer",
+                "minimum": 1,
+                "maximum": _DEFAULT_PAGE_CHARS,
                 "description": "Maximum characters on this page (default 3500).",
             },
         },
@@ -103,7 +108,8 @@ class ReadFileTool(BaseTool):
             if available < 1:
                 return ToolResult(
                     content="read_file metadata exceeds tool_result_limit; increase the limit.",
-                    is_error=True, error_type="schema_error",
+                    is_error=True,
+                    error_type="schema_error",
                 )
             if len(text) <= available:
                 return ToolResult(content=header + text)

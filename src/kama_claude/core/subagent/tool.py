@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -11,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from kama_claude.core.agents.loader import AgentProfile, AgentProfileLoader
 from kama_claude.core.bus.events import (
     RunFinishedEvent,
+    RunInterruptedEvent,
     RunStartedEvent,
     SubagentFinishedEvent,
     SubagentStartedEvent,
@@ -21,12 +23,22 @@ from kama_claude.core.context import ExecutionContext
 from kama_claude.core.events.bus import EventBus
 from kama_claude.core.events.writer import EventWriter
 from kama_claude.core.loop import AgentLoop
+from kama_claude.core.persistence.database import TERMINAL, StorageError, dumps, now
+from kama_claude.core.persistence.journal import (
+    RecoveryRequired,
+    RunJournal,
+    context_state,
+    recover_run,
+    restore_context,
+)
 from kama_claude.core.runs import new_run_id
+from kama_claude.core.runtime import invocation_id, project_directory
 from kama_claude.core.subagent.registry import BackgroundTaskRegistry
 from kama_claude.core.tools.base import BaseTool, ToolResult
 from kama_claude.core.tools.builtin.bash import BashTool
 from kama_claude.core.tools.builtin.list_dir import ListDirTool
 from kama_claude.core.tools.builtin.read_file import ReadFileTool
+from kama_claude.core.tools.builtin.shell import ShellTool
 from kama_claude.core.tools.builtin.task_create import TaskCreateTool
 from kama_claude.core.tools.builtin.task_get import TaskGetTool
 from kama_claude.core.tools.builtin.task_list import TaskListTool
@@ -57,6 +69,7 @@ class SpawnAgentParams(BaseModel):
 
 # 在隔离的冷启动上下文中派生子 agent，支持前台阻塞和后台并行两种模式
 class SpawnAgentTool(BaseTool):
+    recovery_safe = True  # child identity is persisted before its first step
     name = "spawn_agent"
     description = (
         "Spawn an isolated sub-agent to handle a self-contained sub-task. "
@@ -109,6 +122,7 @@ class SpawnAgentTool(BaseTool):
         subagent_config: SubagentConfig | None = None,
         finalize_timeout_s: float = 60.0,
         mcp_tools: list[BaseTool] | None = None,
+        journal: RunJournal | None = None,
     ) -> None:
         self._provider = provider
         self._parent_bus = parent_bus
@@ -125,9 +139,12 @@ class SpawnAgentTool(BaseTool):
         # 子 Loop 自己计时并写结束事件；外层工具超时多留 10 秒收尾，避免仍被 120 秒切断。
         self.execution_timeout_s = self._subagent.run_timeout_s + 10.0
         self._mcp_tools = mcp_tools or []
+        self._journal = journal
 
     # 派生子 agent，前台时阻塞直到完成并返回结果，后台时立即返回 run_id
     async def invoke(self, params: dict[str, object]) -> ToolResult:
+        if self._journal is not None:
+            return await self._invoke_durable(params)
         p = SpawnAgentParams.model_validate(params)
 
         if self._depth >= 2:
@@ -225,6 +242,8 @@ class SpawnAgentTool(BaseTool):
             await self._parent_bus.publish(event)
 
         bus.subscribe(bridge)
+        journal = loop._registry.journal
+        storage_failed = False
         try:
             async with EventWriter(run_path / "events.jsonl", run_id=context.run_id) as writer:
                 writer.subscribe(bus)
@@ -255,21 +274,37 @@ class SpawnAgentTool(BaseTool):
                 except asyncio.CancelledError:
                     context.mark_failed("cancelled")
                     raise
+                except RecoveryRequired as exc:
+                    context.status, context.reason = "paused", str(exc)
+                    if journal is not None:
+                        await journal.pause(str(exc))
+                except StorageError:
+                    storage_failed = True
+                    raise
                 except Exception:
                     logger.exception("Subagent %s failed", context.run_id)
                     context.mark_failed("runtime_error")
                 finally:
                     if not context.is_done():
                         context.mark_failed("runtime_error")
-                    await bus.publish(
-                        RunFinishedEvent(
+                    event: RunFinishedEvent | RunInterruptedEvent = RunFinishedEvent(
+                        run_id=context.run_id,
+                        status=context.status,
+                        reason=context.reason,
+                        steps=context.step,
+                        ts=_now(),
+                    )
+                    if context.status == "paused":
+                        event = RunInterruptedEvent(
                             run_id=context.run_id,
-                            status=context.status,
-                            reason=context.reason,
+                            reason=context.reason or "child recovery required",
                             steps=context.step,
                             ts=_now(),
                         )
-                    )
+                    if not storage_failed:
+                        if journal is not None and context.status != "paused":
+                            await journal.save(context, "finished", events=[event], terminal=True)
+                        await bus.publish(event)
                     await bus.publish(
                         SubagentFinishedEvent(
                             run_id=context.run_id,
@@ -287,6 +322,7 @@ class SpawnAgentTool(BaseTool):
         child_bus: EventBus,
         child_run_id: str,
         profile: AgentProfile | None,
+        journal: RunJournal | None = None,
     ) -> ToolRegistry:
         from kama_claude.core.task.manager import TaskManager
 
@@ -298,14 +334,20 @@ class SpawnAgentTool(BaseTool):
         def _allowed(name: str) -> bool:
             return allowed is None or name in allowed
 
-        registry = ToolRegistry()
+        registry = ToolRegistry(journal=journal)
         _all_tools = [
             ReadFileTool(max_output_chars=self._compaction.tool_result_limit),
             BashTool(),
+            ShellTool(),
             WriteFileTool(),
             ListDirTool(),
         ]
         for t in _all_tools:
+            if isinstance(t, BashTool) and t.name == "bash":
+                try:
+                    t._find_bash()
+                except FileNotFoundError:
+                    continue
             if _allowed(t.name):
                 registry.register(t)
         for mcp_tool in self._mcp_tools:
@@ -337,15 +379,179 @@ class SpawnAgentTool(BaseTool):
                 subagent_config=self._subagent,
                 finalize_timeout_s=self._finalize_timeout_s,
                 mcp_tools=self._mcp_tools,
+                journal=journal,
             )
             if _allowed("spawn_agent"):
                 registry.register(nested)
             if _allowed("agent_result"):
-                registry.register(AgentResultTool(
-                    self._task_registry, default_wait_s=self._subagent.result_wait_s
-                ))
+                registry.register(
+                    AgentResultTool(
+                        self._task_registry, default_wait_s=self._subagent.result_wait_s
+                    )
+                )
 
         return registry
+
+    async def _invoke_durable(self, params: dict[str, object]) -> ToolResult:
+        p = SpawnAgentParams.model_validate(params)
+        assert self._journal is not None
+        if self._depth >= 2:
+            return ToolResult("Subagent nesting limit (2) reached.", True, "runtime_error")
+        db = self._journal.db
+        # invocation.py 设置的是本次 spawn_agent 的 tool_use_id。
+        # 和父 Run ID 一起查找已派发的子任务，父任务恢复时不因重进本方法再创建一个。
+        spawn_id = invocation_id.get()
+        if not spawn_id:
+            raise RuntimeError("durable spawn requires a tool invocation identity")
+        existing = await db.acall(
+            lambda conn: conn.execute(
+                "SELECT id FROM runs WHERE parent_run_id=? AND spawn_id=?",
+                (self._parent_run_id, spawn_id),
+            ).fetchone()
+        )
+        if existing is None:
+            profile = _profile_loader.load(p.subagent_type) if p.subagent_type else None
+            if p.subagent_type and profile is None:
+                return ToolResult(
+                    f"Unknown subagent profile: {p.subagent_type}", True, "schema_error"
+                )
+            child_id = new_run_id()
+            context = ExecutionContext(
+                child_id,
+                p.prompt,
+                self._max_steps,
+                system_prompt_override=profile.system_prompt if profile else None,
+            )
+            parent = db.get_run(self._parent_run_id)
+            metadata = {
+                "goal": p.prompt,
+                "description": p.description,
+                "background": p.run_in_background,
+                "profile": asdict(profile) if profile else None,
+                "depth": self._depth,
+                "project_dir": str(project_directory()),
+                "compaction": asdict(self._compaction),
+                "subagent": asdict(self._subagent),
+                "finalize_timeout_s": self._finalize_timeout_s,
+                "model": parent["metadata"].get("model") if parent else None,
+            }
+            state = {
+                "context": context_state(context),
+                "phase": "ready",
+                "response": None,
+                "tool_index": 0,
+            }
+            # 先存父子关联、角色快照及初始 Context，再创建执行 Task；崩溃后才有据可查。
+            await db.acall(
+                lambda conn: conn.execute(
+                    "INSERT INTO runs(id,session_id,parent_run_id,spawn_id,status,owner,"
+                    "checkpoint,metadata,created_at,updated_at) "
+                    "VALUES(?,?,?,?,'running',?,?,?,?,?)",
+                    (
+                        child_id,
+                        self._session_id,
+                        self._parent_run_id,
+                        spawn_id,
+                        db.instance_id,
+                        dumps(state),
+                        dumps(metadata),
+                        now(),
+                        now(),
+                    ),
+                )
+            )
+        else:
+            child_id = existing[0]
+        row = db.get_run(child_id)
+        assert row is not None
+        context = restore_context(row["checkpoint"]["context"])
+        if row["status"] in TERMINAL:
+            # 子任务已完成但父任务没领结果时，直接复用已确认结论，不再运行子模型。
+            context.status = row["status"]
+            return _context_result(context)
+        entry = self._task_registry.get(child_id)
+        if entry is None:
+            if row["status"] != "running":
+                claimed = await recover_run(db, child_id)
+                if claimed["status"] != "running":
+                    raise RecoveryRequired(
+                        f"child {child_id} is paused; resolve its unknown tool first"
+                    )
+            current = db.get_run(child_id)
+            assert current is not None
+            await self.resume_existing(current, background=p.run_in_background)
+            entry = self._task_registry.get(child_id)
+        if p.run_in_background:
+            return ToolResult(
+                f"Subagent started in background. run_id={child_id}. "
+                "Use agent_result to retrieve result."
+            )
+        if entry is not None:
+            await entry[0]
+            if entry[1].status == "paused":
+                raise RecoveryRequired(
+                    f"child {child_id} is paused; resolve its unknown tool first"
+                )
+            return _context_result(entry[1])
+        raise RuntimeError("child was not registered")
+
+    async def resume_existing(self, row: dict[str, Any], *, background: bool = False) -> None:
+        # 恢复的是业务数据：从保存的配置和 Context 新建工具、Loop 与 asyncio.Task。
+        # 旧进程的 Task/Future 不能反序列化，后台注册表也要重新登记。
+        assert self._journal is not None
+        meta = row["metadata"]
+        self._compaction = CompactionConfig(**meta["compaction"])
+        self._subagent = SubagentConfig(**meta["subagent"])
+        context = restore_context(row["checkpoint"]["context"])
+        profile = AgentProfile(**meta["profile"]) if meta.get("profile") else None
+        child_bus = EventBus()
+        journal = RunJournal(self._journal.db, self._session_id, row["id"], child=True)
+        registry = self._build_child_registry(child_bus, row["id"], profile, journal)
+        names = [t["name"] for t in registry.tool_schemas()]
+        if set(meta.get("tool_names", [])) - set(names):
+            raise RecoveryRequired("required child tools/MCP server unavailable")
+        if meta.get("tool_names"):
+            registry._tools = {
+                name: tool for name, tool in registry._tools.items() if name in meta["tool_names"]
+            }
+        else:
+            meta["tool_names"] = names
+        await journal.initialize(context, meta)
+        loop = AgentLoop(
+            self._provider,
+            registry,
+            child_bus,
+            permission_manager=self._permission_manager,
+            session_id=self._session_id,
+            permission_namespace=f"{journal.db.instance_id}/{row['id']}/{journal.version}",
+            compactor=Compactor(
+                child_bus,
+                self._runs_dir / row["id"],
+                self._session_id,
+                tool_result_limit=self._compaction.tool_result_limit,
+                tool_result_keep=self._compaction.tool_result_keep,
+                persist=lambda ctx: journal.save(ctx, "compacted"),
+            ),
+            compact_threshold=self._compaction.auto_threshold,
+            tool_result_limit=self._compaction.tool_result_limit,
+            tool_result_keep=self._compaction.tool_result_keep,
+            finalize_timeout_s=meta["finalize_timeout_s"],
+        )
+        task = asyncio.create_task(
+            self._run_child(
+                loop,
+                context,
+                child_bus,
+                self._runs_dir / row["id"],
+                meta["description"],
+            ),
+            name=f"subagent:{row['id']}",
+        )
+        self._task_registry.register(row["id"], task, context)
+        # 前台在这里等子 Loop 结束；后台只登记 Task 就返回 _invoke_durable，
+        # 再由它交回编号，供 agent_result 查询。
+        if not background:
+            await task
 
 
 class AgentResultParams(BaseModel):
@@ -369,6 +575,7 @@ def _context_result(context: ExecutionContext) -> ToolResult:
 
 # 查询后台 subagent 的执行状态和最终结果
 class AgentResultTool(BaseTool):
+    recovery_safe = True
     name = "agent_result"
     description = (
         "Retrieve the result of a background sub-agent previously started with spawn_agent. "
@@ -405,6 +612,18 @@ class AgentResultTool(BaseTool):
     async def invoke(self, params: dict[str, object]) -> ToolResult:
         p = AgentResultParams.model_validate(params)
         entry = self._task_registry.get(p.run_id)
+        if entry is None:
+            row = self._task_registry.persisted(p.run_id)
+            if row is not None and row.get("checkpoint"):
+                if row["status"] in TERMINAL:
+                    context = restore_context(row["checkpoint"]["context"])
+                    context.status = row["status"]
+                    return _context_result(context)
+                if self._task_registry.resumer is not None:
+                    await self._task_registry.resumer(p.run_id)
+                    entry = self._task_registry.get(p.run_id)
+                else:
+                    return ToolResult(f"Subagent {p.run_id} is {row['status']}; use run.resume.")
         if entry is None:
             return ToolResult(
                 content=f"Unknown run_id: {p.run_id}. Only background subagents can be queried.",

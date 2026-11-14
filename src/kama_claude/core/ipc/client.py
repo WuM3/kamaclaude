@@ -37,8 +37,12 @@ class SocketClient:
     def last_sequences(self) -> dict[str, int]:
         return dict(self._last_sequences)
 
+    def seed_sequences(self, sequences: dict[str, int]) -> None:
+        self._last_sequences.update(sequences)
+
     # 建立一条同时承载命令响应与事件推送的 TCP 连接
     async def connect(self) -> None:
+        # TUI/CLI 在这里连接 Core；Core 的 asyncio 随后安排 _handle_connection 处理这个连接。
         self._reader, self._writer = await asyncio.open_connection(
             self._host,
             self._port,
@@ -75,16 +79,19 @@ class SocketClient:
     async def _write(self, request: JsonRpcRequest) -> None:
         if self._writer is None:
             raise RuntimeError("not connected — call connect() first")
+        # 加换行后交给连接发送；Core 的 reader.readline() 以这个换行判断一条请求已收齐。
         self._writer.write(request.model_dump_json().encode() + b"\n")
+        # 这里只等发送缓冲可继续写；Core 处理完没有，要由下面 send_command 等响应判断。
         await self._writer.drain()
 
-    # 创建取件 Future，发送请求，并限时等待相同 id 的响应
+    # TUI/CLI 调用：把 method（如 session.send_message）和 params 发给 Core，再等它的响应。
     async def send_command(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         req_id = self._next_id()
         future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self._pending[req_id] = future
         try:
             await self._write(JsonRpcRequest(id=req_id, method=method, params=params))
+            # run_event_loop 收到同 id 的响应后，_dispatch 会设置这个 future，本句才返回结果。
             return await asyncio.wait_for(future, self._request_timeout)
         finally:
             self._pending.pop(req_id, None)
@@ -98,6 +105,7 @@ class SocketClient:
         try:
             while True:
                 try:
+                    # 这是客户端等 Core 的响应/事件；接用户请求的是服务端 SocketServer._read_loop。
                     line = await self._reader.readline()
                 except (OSError, ValueError):
                     break
@@ -125,12 +133,13 @@ class SocketClient:
             event = msg.get("event")
         if isinstance(event, dict):
             run_id, seq = event.get("run_id"), event.get("seq")
-            if isinstance(run_id, str) and isinstance(seq, int) and seq > 0:
+            sequenced = not str(event.get("type", "")).startswith("session.")
+            if sequenced and isinstance(run_id, str) and isinstance(seq, int) and seq > 0:
                 if seq <= self._last_sequences.get(run_id, 0):
                     return
             for handler in list(self._event_handlers):
                 await handler(event)
-            if isinstance(run_id, str) and isinstance(seq, int) and seq > 0:
+            if sequenced and isinstance(run_id, str) and isinstance(seq, int) and seq > 0:
                 self._last_sequences[run_id] = seq
             return
 

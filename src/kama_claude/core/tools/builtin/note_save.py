@@ -46,6 +46,7 @@ class NoteSaveTool(BaseTool):
                 is_error=True,
                 error_type="runtime_error",
             )
+        # 单独写 notes.md；Runner 下一轮读回，不会在这里把它再次追加进当前 context.messages。
         self._store.append_note(self._session_id, content, self._run_id)
         # saved 先返回 invoke_tool，再返回 Loop，成为 tool_result；不会在这里发网络响应。
         return ToolResult(content="saved")

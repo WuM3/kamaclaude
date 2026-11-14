@@ -4,6 +4,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from kama_claude.core.runtime import project_path
 from kama_claude.core.tools.base import BaseTool, ToolResult
 
 _MAX_DEPTH = 4
@@ -18,6 +19,7 @@ class ListDirParams(BaseModel):
 
 class ListDirTool(BaseTool):
     retry_safe = True
+    recovery_safe = True
     params_model = ListDirParams
     name = "list_dir"
     description = (
@@ -50,7 +52,7 @@ class ListDirTool(BaseTool):
         if ".." in Path(path_str).parts:
             raise PermissionError(f"path traversal not allowed: {path_str}")
 
-        root = Path(path_str)
+        root = project_path(path_str)
         if not root.exists():
             raise FileNotFoundError(f"no such directory: {path_str}")
         if not root.is_dir():

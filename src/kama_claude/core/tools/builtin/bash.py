@@ -4,13 +4,13 @@ import asyncio
 import locale
 import os
 import shutil
-import signal
-import subprocess
 import sys
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from kama_claude.core.processes.manager import ManagedProcess, start_managed
+from kama_claude.core.runtime import project_directory
 from kama_claude.core.tools.base import BaseTool, ToolResult
 
 _MAX_OUTPUT_BYTES = 64 * 1024  # 64 KB
@@ -26,7 +26,9 @@ class BashParams(BaseModel):
 def _decode_output(raw: bytes) -> str:
     try:
         return raw.decode("utf-8")
-    except UnicodeDecodeError:
+    except UnicodeDecodeError as exc:
+        if exc.reason == "unexpected end of data" and exc.end == len(raw):
+            return raw[: exc.start].decode("utf-8")
         return raw.decode(locale.getencoding(), errors="replace")
 
 
@@ -82,7 +84,7 @@ class BashTool(BaseTool):
         )
 
     # 使用非交互 Bash 执行命令，保留当前 Python 环境并统一 Windows 子进程的 UTF-8 输出
-    async def _start_process(self, command: str) -> asyncio.subprocess.Process:
+    async def _start_process(self, command: str) -> ManagedProcess:
         bash = Path(self._find_bash())
         environment = os.environ.copy()
         paths = [Path(sys.executable).parent, bash.parent, bash.parent.parent / "usr/bin"]
@@ -90,34 +92,16 @@ class BashTool(BaseTool):
         environment["PATH"] = prefix + os.pathsep + environment.get("PATH", "")
         if sys.platform == "win32":
             environment.update(LANG="C.UTF-8", LC_ALL="C.UTF-8", PYTHONUTF8="1")
-        return await asyncio.create_subprocess_exec(
-            str(bash), "--noprofile", "--norc", "-c", command,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
+        # bash 工具也先启动受管 Worker，再由 Worker 启动下面指定的 Bash 程序。
+        return await start_managed(
+            [str(bash), "--noprofile", "--norc", "-c", command],
+            cwd=project_directory(),
             env=environment,
-            start_new_session=sys.platform != "win32",
-            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
         )
 
     # 结束本工具启动的进程树并回收管道，避免超时或取消后留下后台命令
-    async def _stop_process(self, proc: asyncio.subprocess.Process) -> None:
-        if proc.returncode is None:
-            if sys.platform == "win32":
-                killer = await asyncio.create_subprocess_exec(
-                    "taskkill", "/PID", str(proc.pid), "/T", "/F",
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL,
-                    creationflags=subprocess.CREATE_NO_WINDOW,
-                )
-                await killer.wait()
-                if proc.returncode is None:
-                    proc.kill()
-            else:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-        await proc.communicate()
+    async def _stop_process(self, proc: ManagedProcess) -> None:
+        await proc.stop()
 
     # 在子进程中执行 shell 命令，合并 stdout/stderr，超时或非零退出码时返回错误
     async def invoke(self, params: dict[str, object]) -> ToolResult:
@@ -126,11 +110,10 @@ class BashTool(BaseTool):
         timeout = validated.timeout
 
         try:
+            # ShellTool 继承本方法；self 是 ShellTool 时，这句进入 shell.py 的 _start_process。
             proc = await self._start_process(command)
             try:
-                stdout_bytes, _ = await asyncio.wait_for(
-                    proc.communicate(), timeout=timeout
-                )
+                stdout_bytes, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
             except TimeoutError:
                 return ToolResult(
                     content=f"[timeout after {timeout}s]",
@@ -159,4 +142,5 @@ class BashTool(BaseTool):
                 is_error=True,
                 error_type="runtime_error",
             )
+        # 输出先回 invoke_tool，再回 Loop 加入 context.messages；下一次请求模型时才交给模型。
         return ToolResult(content=output or "[no output]")

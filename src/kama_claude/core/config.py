@@ -81,6 +81,11 @@ class McpConfig:
 
 
 @dataclass
+class StorageConfig:
+    database: str = ""  # empty: KAMA_SESSIONS_DIR/state.sqlite3
+
+
+@dataclass
 class KamaConfig:
     host: str = _DEFAULT_HOST
     port: int = _DEFAULT_PORT
@@ -92,6 +97,7 @@ class KamaConfig:
     permission: PermissionConfig = field(default_factory=PermissionConfig)
     compaction: CompactionConfig = field(default_factory=CompactionConfig)
     mcp: McpConfig = field(default_factory=McpConfig)
+    storage: StorageConfig = field(default_factory=StorageConfig)
 
 
 # 构建并返回运行时配置：默认值 → TOML → .env → 系统环境变量（后者优先级最高）
@@ -137,9 +143,20 @@ def _apply_toml(config: KamaConfig, data: dict[str, Any]) -> None:
         "permission",
         "compaction",
         "mcp",
+        "storage",
     }
     if unknown:
         raise SystemExit(f"Unknown top-level config keys: {', '.join(sorted(unknown))}")
+
+    if "storage" in data:
+        storage = data["storage"]
+        if (
+            not isinstance(storage, dict)
+            or set(storage) - {"database"}
+            or not isinstance(storage.get("database", ""), str)
+        ):
+            raise SystemExit("Config error: [storage] supports a string database path")
+        config.storage.database = storage.get("database", "")
 
     if "core" in data:
         core = data["core"]
@@ -373,6 +390,8 @@ def _seconds(
 
 # 用 KAMA_* 环境变量覆盖 config 中对应字段（若变量已设置）
 def _apply_env(config: KamaConfig) -> None:
+    if "KAMA_DATABASE" in os.environ:
+        config.storage.database = os.environ["KAMA_DATABASE"]
     for name, target, attribute, allow_zero, maximum in (
         ("KAMA_FINALIZE_TIMEOUT_S", config.agent, "finalize_timeout_s", False, None),
         ("KAMA_SUBAGENT_TIMEOUT_S", config.subagent, "run_timeout_s", False, None),

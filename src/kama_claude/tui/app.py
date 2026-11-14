@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import time
+import uuid
 from typing import Any
 
 from rich.markdown import Markdown
@@ -14,15 +15,55 @@ from textual.binding import Binding
 from textual.containers import VerticalScroll
 from textual.css.query import NoMatches
 from textual.message import Message
+from textual.screen import ModalScreen
 from textual.widget import Widget
-from textual.widgets import Label, Static, TextArea
+from textual.widgets import Button, Label, OptionList, Static, TextArea
+from textual.widgets.option_list import Option
 
 from kama_claude.core.config import KamaConfig
 from kama_claude.core.ipc.client import IpcError, SocketClient
-from kama_claude.core.session.manager import SESSION_BUSY, SESSION_NOT_FOUND
+from kama_claude.core.session.manager import SESSION_BUSY
 from kama_claude.core.skills.loader import SkillLoader
 
 log = logging.getLogger(__name__)
+
+
+class SessionPicker(ModalScreen[str | None]):
+    DEFAULT_CSS = """
+    SessionPicker { align: center middle; }
+    #session-picker {
+        width: 85%; height: 80%; border: round $accent;
+        background: $surface; padding: 1 2;
+    }
+    #session-options { height: 1fr; }
+    """
+    BINDINGS = [("escape", "dismiss_picker", "返回")]
+
+    def __init__(self, sessions: list[dict[str, Any]]) -> None:
+        super().__init__()
+        self._sessions = sessions
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="session-picker"):
+            yield Label("选择会话 · 退出窗口会保留会话")
+            yield OptionList(
+                *[
+                    Option(f"{s['id']}  [{s['status']}]  {escape(s['title'])}", id=s["id"])
+                    for s in self._sessions
+                ],
+                id="session-options",
+            )
+            yield Button("新建会话", id="create-session")
+            yield Button("返回", id="cancel-session")
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        self.dismiss(event.option.id)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        self.dismiss("__new__" if event.button.id == "create-session" else None)
+
+    def action_dismiss_picker(self) -> None:
+        self.dismiss(None)
 
 
 # 为折叠摘要截取指定长度的文字
@@ -453,6 +494,7 @@ class ChatTextArea(TextArea):
                 popup.select_current()
                 return
             if self.text.strip() and not self.read_only and not self.disabled:
+                # 发给 Textual；它按 Submitted 的消息类型调用 App.on_chat_text_area_submitted。
                 self.post_message(self.Submitted(self))
             return
         if key in ("alt+enter", "shift+enter", "ctrl+j", "super+enter"):
@@ -500,6 +542,8 @@ class KamaTuiApp(App[None]):
     )
     BINDINGS = [
         Binding("ctrl+q", "quit", "quit"),
+        Binding("ctrl+n", "new_session", "新建会话", priority=True),
+        Binding("ctrl+l", "sessions", "会话列表", priority=True),
     ]
     RECONNECT_DELAY = 2.0
     CSS = """
@@ -538,6 +582,7 @@ class KamaTuiApp(App[None]):
         self._permission_selects: dict[str, PermissionSelect] = {}
         self._last_sequences: dict[str, int] = {}
         self._last_run_id = replay_run_id
+        self._replay_run_id = replay_run_id
         self._session_id: str | None = None
         self._session_closed = False
         self._active_run_id: str | None = None
@@ -550,6 +595,197 @@ class KamaTuiApp(App[None]):
         self._compacting = False
         self._compact_task: asyncio.Task[None] | None = None
         self._send_task: asyncio.Task[None] | None = None
+        self._subscription_id: str | None = None
+        self._session_cursors: dict[str, int] = {}
+        self._requests: dict[str, tuple[str, str]] = {}
+        self._switching = False
+        self._recovery_needed = False
+        self._connected = asyncio.Event()
+
+    def action_new_session(self) -> None:
+        self.run_worker(self._new_session(), group="session-ui", exclusive=True)
+
+    async def _new_session(self) -> None:
+        if self._client is None:
+            return
+        # Ctrl+N 或 /new 只让 Core 建会话；提交实际问题后，Core 才为该问题创建 Loop。
+        created = await self._client.send_command("session.create", {"mode": "chat"})
+        await self._attach_session(self._client, str(created["session_id"]))
+
+    def action_sessions(self) -> None:
+        self.run_worker(self._show_sessions(), group="session-list", exclusive=True)
+
+    async def _show_sessions(self) -> None:
+        if self._client is None:
+            return
+        result = await self._client.send_command("session.list", {})
+
+        def selected(sid: str | None) -> None:
+            if sid == "__new__":
+                self.action_new_session()
+            elif sid:
+                self.run_worker(self._switch_to(sid), group="session-ui", exclusive=True)
+
+        self.push_screen(SessionPicker(result["sessions"]), selected)
+
+    async def _switch_to(self, sid: str) -> None:
+        if self._client is not None:
+            try:
+                await self._attach_session(self._client, sid)
+            except (IpcError, OSError, TimeoutError, ValueError) as exc:
+                self._append(Static(f"[red]{escape(str(exc))}[/red]"))
+
+    async def _attach_session(self, client: SocketClient, sid: str) -> None:
+        # 这里只改变窗口关注的会话：取消旧事件订阅，不取消原会话在 Core 中的 Run。
+        await client.send_command("session.open", {"session_id": sid})
+        self._replay_run_id = None
+        if self._subscription_id is not None:
+            await client.send_command(
+                "event.unsubscribe", {"subscription_id": self._subscription_id}
+            )
+        self._subscription_id = None
+        self._switching = True
+        self._refresh_prompt()
+        try:
+            # Core 一次返回历史、状态和事件游标；下面先重建界面，再从游标衔接进度。
+            history = await client.send_command("session.get_history", {"session_id": sid})
+            self._session_id = sid
+            self._session_closed = history["status"] == "closed"
+            self._busy = history["status"] == "running"
+            self._recovery_needed = history["status"] in ("paused", "interrupted")
+            self._active_run_id = (
+                history.get("run_ids", [None])[-1]
+                if self._busy and history.get("run_ids")
+                else None
+            )
+            self._session_cursors[sid] = history.get("event_cursor", 0)
+            self._last_sequences.update(history.get("run_sequences", {}))
+            client.seed_sequences(history.get("run_sequences", {}))
+            for select in self._permission_selects.values():
+                select.remove()
+            self._permission_selects.clear()
+            self._pending_permission_blocks.clear()
+            self._permission_runs.clear()
+            self._pending_tool_blocks.clear()
+            self._llm_streams.clear()
+            self._subagent_parents.clear()
+            self._subagent_run_ids.clear()
+            self._subagent_start_times.clear()
+            self._current_llm = None
+            self._current_llm_run = None
+            self._last_context_pct = float(history.get("context_pct", 0.0))
+            log_view = self.query_one("#log-view", VerticalScroll)
+            await log_view.remove_children()
+            self._render_history(history["messages"], history.get("message_runs", []))
+            for child in history.get("subagents", []):
+                self._subagent_parents[child["run_id"]] = child["parent_run_id"]
+                if child["status"] not in ("success", "failed", "cancelled", "abandoned"):
+                    self._subagent_run_ids[child["run_id"]] = child["description"]
+                self._append(
+                    Static(
+                        f"子任务 {escape(child['run_id'])}  "
+                        f"{escape(child['description'])}  {child['status']}",
+                        classes="log-line",
+                    )
+                )
+            for event in history.get("pending_events", []):
+                self._handle_event(event)
+            self._switching = False
+            # 快照之后新发生的事件会回放补齐，加载历史期间不需要靠轮询猜最新状态。
+            subscribed = await client.send_command(
+                "event.subscribe",
+                {
+                    "topics": ["*"],
+                    "scope": f"session:{sid}",
+                    "after_event_id": history.get("event_cursor", 0),
+                },
+            )
+            self._subscription_id = str(subscribed["subscription_id"])
+            if self._recovery_needed:
+                await self._recovery_command("resume", "")
+        finally:
+            self._switching = False
+            self._refresh_prompt()
+
+    def _render_history(self, messages: list[dict[str, Any]], runs: list[str]) -> None:
+        tools: dict[tuple[str, str], ToolCallBlock] = {}
+        for index, message in enumerate(messages):
+            run_id = runs[index] if index < len(runs) else ""
+            content = message["content"]
+            if isinstance(content, str):
+                self._append(
+                    Static(f"> {escape(content)}", classes="user-turn")
+                    if message["role"] == "user"
+                    else Static(Markdown(content))
+                )
+                continue
+            for block in content:
+                if block.get("type") == "text":
+                    self._append(Static(Markdown(str(block.get("text", ""))), classes="log-line"))
+                elif block.get("type") == "tool_use":
+                    widget = ToolCallBlock(str(block["name"]), block.get("input", {}))
+                    tools[(run_id, block["id"])] = widget
+                    self._pending_tool_blocks[(run_id, block["id"])] = widget
+                    self._append(widget)
+                elif (
+                    block.get("type") == "tool_result"
+                    and (run_id, block.get("tool_use_id")) in tools
+                ):
+                    key = (run_id, block["tool_use_id"])
+                    self._pending_tool_blocks.pop(key, None)
+                    tools[key].set_result(
+                        str(block.get("content", "")), 0, is_error=bool(block.get("is_error"))
+                    )
+
+    async def _recovery_command(self, action: str, arguments: str) -> None:
+        client, sid = self._client, self._session_id
+        if client is None or sid is None:
+            return
+        try:
+            parts = arguments.split()
+            if action == "resume" and not parts:
+                # 只输入 /resume 时列出中断任务；带 run_id 的四种命令继续走下面的公共发送代码。
+                runs = (await client.send_command("run.list", {"session_id": sid}))["runs"]
+                for row in runs:
+                    if row["status"] not in ("interrupted", "paused"):
+                        continue
+                    self._append(
+                        Static(
+                            f"Run {escape(row['run_id'])}: {row['status']}, "
+                            f"step={row['step']}, phase={row['phase']}\n"
+                            f"/resume {row['run_id']} · /pause {row['run_id']} "
+                            f"· /abandon {row['run_id']}",
+                            classes="log-line",
+                        )
+                    )
+                    for tc in row["unknown_tools"]:
+                        self._append(
+                            Static(
+                                f"结果未知：{escape(tc['name'])} "
+                                f"{escape(_params_str(tc['params']))}\n"
+                                f"/replay {row['run_id']} {escape(tc['tool_use_id'])}",
+                                classes="log-line",
+                            )
+                        )
+                return
+            if len(parts) != (2 if action == "replay" else 1):
+                raise ValueError(
+                    f"/{action} <run_id>" + (" <tool_use_id>" if action == "replay" else "")
+                )
+            # 四种命令共用 run.resume；例如 /abandon run-A 会传 decision="abandon"。
+            await client.send_command(
+                "run.resume",
+                {
+                    "run_id": parts[0],
+                    "decision": action,
+                    "tool_use_id": parts[1] if action == "replay" else None,
+                    "session_id": sid,
+                },
+            )
+            if self._session_id == sid:
+                await self._attach_session(client, sid)
+        except (IpcError, OSError, TimeoutError, ValueError) as exc:
+            self._append(Static(f"[red]{escape(str(exc))}[/red]"))
 
     # 创建连接状态、终端滚动区和目标输入框
     def compose(self) -> ComposeResult:
@@ -568,14 +804,24 @@ class KamaTuiApp(App[None]):
 
     # 维护本地斜杠命令候选与输入选择
     def _build_slash_items(self) -> list[tuple[str, str]]:
-        items: list[tuple[str, str]] = [("compact", "compress context window")]
+        items: list[tuple[str, str]] = [
+            ("new", "新建会话"),
+            ("sessions", "会话列表"),
+            ("switch", "切换会话 ID"),
+            ("close", "显式关闭当前会话"),
+            ("resume", "列出中断任务或恢复 Run ID"),
+            ("pause", "暂停 Run ID"),
+            ("abandon", "放弃 Run ID"),
+            ("replay", "重放 Run ID Tool ID（需重新审批）"),
+            ("compact", "compress context window"),
+        ]
         try:
             loader = SkillLoader()
             for skill in loader.list_all_skills():
                 desc = skill.description.splitlines()[0] if skill.description else ""
                 if len(desc) > 60:
                     desc = desc[:57] + "..."
-                if skill.name != "compact":
+                if skill.name not in {name for name, _ in items}:
                     items.append((skill.name, desc))
         except Exception:
             pass
@@ -637,6 +883,7 @@ class KamaTuiApp(App[None]):
         if prompt is not None and prompt.is_attached:
             prompt.disabled = (
                 self._client is None
+                or self._switching
                 or self._busy
                 or self._session_closed
                 or self._compacting
@@ -654,7 +901,9 @@ class KamaTuiApp(App[None]):
                 if self._compacting
                 else "agent is working..."
                 if self._busy
-                else "输入消息 — Enter 发送，Shift/Alt+Enter 换行，Ctrl+Q 退出"
+                else "中断任务：/resume 查看，/resume <run_id> 恢复"
+                if self._recovery_needed
+                else "Enter 发送 · Ctrl+N 新建 · Ctrl+L 会话列表 · Ctrl+Q 退出"
             )
             if not prompt.disabled:
                 prompt.focus()
@@ -716,7 +965,11 @@ class KamaTuiApp(App[None]):
         try:
             await client.send_command(
                 "permission.respond",
-                {"tool_use_id": msg.tool_use_id, "decision": msg.decision},
+                {
+                    "tool_use_id": msg.tool_use_id,
+                    "decision": msg.decision,
+                    "session_id": self._session_id,
+                },
             )
         except (IpcError, OSError, TimeoutError, RuntimeError) as exc:
             msg.widget._decided = False
@@ -743,6 +996,7 @@ class KamaTuiApp(App[None]):
     async def _do_compact(self, client: SocketClient, session_id: str) -> None:
         self._append(Static("[dim]⚡ compacting context...[/dim]", classes="log-line"))
         try:
+            # /compact 到 CoreApp._session_compact_handler，再由 SessionManager.compact 写摘要历史。
             result = await client.send_command(
                 "session.compact",
                 {"session_id": session_id, "focus": ""},
@@ -767,6 +1021,37 @@ class KamaTuiApp(App[None]):
     async def on_chat_text_area_submitted(self, event: ChatTextArea.Submitted) -> None:
         content = event.value.strip()
         if not content:
+            return
+        # 如 /resume run-A，拆成 command="/resume"、arguments="run-A"；先处理这些固定命令。
+        command, _, arguments = content.partition(" ")
+        if command in (
+            "/new",
+            "/sessions",
+            "/switch",
+            "/close",
+            "/resume",
+            "/pause",
+            "/abandon",
+            "/replay",
+        ):
+            event.text_area.text = ""
+            if command == "/new":
+                self.action_new_session()
+            elif command == "/sessions":
+                self.action_sessions()
+            elif command == "/switch":
+                self.run_worker(
+                    self._switch_to(arguments.strip()), group="session-ui", exclusive=True
+                )
+            elif command == "/close" and self._client and self._session_id:
+                await self._client.send_command("session.close", {"session_id": self._session_id})
+            elif command in ("/resume", "/pause", "/abandon", "/replay"):
+                # 这里是 Textual 安排协程，与 processes/worker.py 中的独立命令进程无关。
+                self.run_worker(
+                    self._recovery_command(command[1:], arguments),
+                    group="recovery",
+                    exclusive=False,
+                )
             return
         if content == "/compact":
             if (
@@ -803,41 +1088,41 @@ class KamaTuiApp(App[None]):
         self._update_header("running")
         # 单独安排一个等待 RPC 的协程，让当前界面处理函数尽快返回，继续响应按键。
         # 它与 Core 中实际处理 Run 的 Task 分属两个 Python 进程。
+        # 普通输入及 /review 等 Skill 原文发给 Core；Skill 的文件查找由 SessionManager 处理。
         self._send_task = asyncio.create_task(
             self._send_message(content, self._client, self._session_id)
         )
 
     # 等待同步会话 RPC 的结果，断线或协议错误时解除当前请求的忙碌状态
-    async def _send_message(self, content: str, client: SocketClient, session_id: str) -> None:
+    async def _send_message(
+        self,
+        content: str,
+        client: SocketClient,
+        session_id: str,
+        request_id: str | None = None,
+    ) -> None:
+        # 重连时调用者传回原 request_id，Core 据此返回原 Run，避免重复发送生成第二次任务。
+        request_id = request_id or uuid.uuid4().hex
+        self._requests[session_id] = (content, request_id)
         try:
+            # 例如 content="读取 README.md"；Core 按 method 找到 _session_send_handler。
             # RPC 会等整轮 Run 结束；同一条连接上的 run_event_loop 仍接收 event.push 进度。
             await client.send_command(
                 "session.send_message",
-                {"session_id": session_id, "content": content},
+                {"session_id": session_id, "content": content, "request_id": request_id},
             )
+            if self._requests.get(session_id) == (content, request_id):
+                self._requests.pop(session_id, None)
         except (IpcError, OSError, TimeoutError, RuntimeError) as exc:
-            if asyncio.current_task() is self._send_task:
+            if session_id == self._session_id and asyncio.current_task() is self._send_task:
                 # busy 表示后端仍在执行；继续等该会话的 waiting_for_input 事件。
                 self._busy = isinstance(exc, IpcError) and exc.code == SESSION_BUSY
                 self._refresh_prompt()
                 if self._prompt() is not None:
                     self._append(Static(f"[red]send error: {escape(str(exc))}[/red]"))
 
-    # 空闲时尽力关闭会话，运行中退出界面时让任务继续由 Core 托管
+    # 退出只断开窗口；显式 /close 才关闭会话。
     async def action_quit(self) -> None:
-        if (
-            self._client is not None
-            and self._session_id is not None
-            and not self._busy
-            and not self._compacting
-        ):
-            try:
-                await asyncio.wait_for(
-                    self._client.send_command("session.close", {"session_id": self._session_id}),
-                    1,
-                )
-            except (IpcError, OSError, TimeoutError, RuntimeError):
-                pass
         self.exit()
 
     # 向日志视图追加一个 widget 并滚动到底部
@@ -890,12 +1175,24 @@ class KamaTuiApp(App[None]):
                 continue
 
             header.update(f"[bold]KamaClaude[/bold]  [dim]{self._host}:{self._port}[/dim]")
+            # 这项任务专门等 Core 的响应和事件；另一边 Core 用自己的 _read_loop 等我们的请求。
             loop_task = asyncio.create_task(client.run_event_loop())
 
             # 保存已渲染的运行游标，重连时只补发缺失事件
             async def on_event(event: dict[str, Any]) -> None:
+                sid = event.get("session_id")
+                # 先按会话过滤，再更新游标和控件，旧订阅残留的推送不会污染当前窗口。
+                if self._replay_run_id is None and sid != self._session_id:
+                    return
+                event_id = event.get("event_id", 0)
+                if sid and event_id and event_id <= self._session_cursors.get(sid, 0):
+                    return
+                if sid and event_id:
+                    self._session_cursors[sid] = event_id
                 run_id, seq = event.get("run_id"), event.get("seq")
-                if isinstance(run_id, str):
+                if isinstance(run_id, str) and not str(event.get("type", "")).startswith(
+                    "session."
+                ):
                     if run_id not in self._subagent_parents and event.get("type") not in {
                         "subagent.started",
                         "subagent.finished",
@@ -908,55 +1205,49 @@ class KamaTuiApp(App[None]):
             client.on_event(on_event)
 
             try:
-                params: dict[str, Any] = {
-                    "topics": ["run.*", "step.*", "tool.*", "llm.token", "llm.usage", "log.*"],
-                    "scope": "global",
-                }
-                params["topics"].extend(
-                    [
-                        "session.*",
-                        "permission.*",
-                        "context.*",
-                        "llm.stream_reset",
-                        "subagent.*",
-                        "skill.*",
-                    ]
-                )
-                if self._last_run_id is not None:
-                    params["replay_from_run"] = self._last_run_id
-                    params["after_seq"] = self._last_sequences.get(self._last_run_id, 0)
-                await client.send_command("event.subscribe", params)
-                if self._session_id is not None:
-                    try:
-                        # 这里主要用返回的 status 同步输入状态，不是把返回的旧消息重新画到界面。
-                        history = await client.send_command(
-                            "session.get_history",
-                            {"session_id": self._session_id},
+                self._subscription_id = None
+                if self._replay_run_id:
+                    await client.send_command(
+                        "event.subscribe",
+                        {
+                            "topics": ["*"],
+                            "scope": f"run:{self._replay_run_id}",
+                            "replay_from_run": self._replay_run_id,
+                            "after_seq": self._last_sequences.get(self._replay_run_id, 0),
+                        },
+                    )
+                else:
+                    if self._session_id is None:
+                        sessions = (await client.send_command("session.list", {}))["sessions"]
+                        existing = next(
+                            (
+                                s
+                                for s in sessions
+                                if s["mode"] == "chat" and s["status"] != "closed"
+                            ),
+                            None,
                         )
-                        # session 事件不会写入单轮回放文件，重连后读取当前状态补齐。
-                        self._busy = history["status"] == "running"
-                        self._session_closed = history["status"] == "closed"
-                        if not self._busy:
-                            self._active_run_id = None
-                    except IpcError as exc:
-                        if exc.code != SESSION_NOT_FOUND:
-                            raise
-                        self._session_id = None
-                        self._session_closed = False
-                        self._busy = False
-                        self._active_run_id = None
-                if self._session_id is None:
-                    created = await client.send_command("session.create", {"mode": "chat"})
-                    self._session_id = str(created["session_id"])
-                    self._session_closed = False
+                        if existing:
+                            self._session_id = existing["id"]
+                        else:
+                            created = await client.send_command("session.create", {"mode": "chat"})
+                            self._session_id = str(created["session_id"])
+                    await self._attach_session(client, self._session_id)
+                    pending = self._requests.get(self._session_id)
+                    if pending:
+                        self._send_task = asyncio.create_task(
+                            self._send_message(pending[0], client, self._session_id, pending[1])
+                        )
                 self._client = client
                 self._refresh_prompt()
+                self._connected.set()
                 await loop_task
             except (IpcError, OSError, TimeoutError) as exc:
                 header.update(
                     f"[bold]KamaClaude[/bold]  [red]subscribe error: {escape(str(exc))}[/red]"
                 )
             finally:
+                self._connected.clear()
                 if self._compact_task is not None and not self._compact_task.done():
                     self._compact_task.cancel()
                     await asyncio.gather(self._compact_task, return_exceptions=True)
@@ -980,6 +1271,12 @@ class KamaTuiApp(App[None]):
 
     # 根据事件 type 路由到对应渲染逻辑
     def _handle_event(self, event: dict[str, Any]) -> None:
+        if (
+            event.get("session_id")
+            and event["session_id"] != self._session_id
+            and event.get("run_id") != self._replay_run_id
+        ):
+            return
         t = event.get("type", "")
         run_id = str(event.get("run_id", ""))
 
@@ -1023,6 +1320,21 @@ class KamaTuiApp(App[None]):
                 self._permission_selects[tool_use_id] = select
                 self._mount_permission_select(select)
                 self._refresh_prompt()
+            return
+        if t == "run.interrupted":
+            self._break_llm(run_id)
+            if run_id not in self._subagent_parents:
+                self._busy = False
+                self._recovery_needed = True
+                self._refresh_prompt()
+            self._append(
+                Static(
+                    f"[yellow]Run {escape(run_id)} 暂停："
+                    f"{escape(str(event.get('reason', '')))}[/yellow]\n"
+                    f"/resume 查看恢复选项",
+                    classes="log-line",
+                )
+            )
             return
         if t in {"permission.granted", "permission.denied"}:
             tool_use_id = str(event.get("tool_use_id", ""))
@@ -1126,6 +1438,8 @@ class KamaTuiApp(App[None]):
             tool_use_id = str(event.get("tool_use_id", ""))
             tool_name = str(event.get("tool_name", ""))
             params = event.get("params") or {}
+            if (run_id, tool_use_id) in self._pending_tool_blocks:
+                return
             tc_block = ToolCallBlock(tool_name, params)
             if run_id in self._subagent_parents:
                 tc_block.styles.padding = (0, 2, 0, self._subagent_indent(run_id))

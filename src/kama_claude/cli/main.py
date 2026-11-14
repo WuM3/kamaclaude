@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import asyncio
+import json
 from enum import StrEnum
+from pathlib import Path
 from typing import Annotated
 
 import typer
@@ -8,11 +11,14 @@ import typer
 from kama_claude.cli.commands.ping import cmd_ping
 from kama_claude.cli.commands.version import cmd_version
 from kama_claude.core.config import get_config
+from kama_claude.core.ipc.client import IpcError
 from kama_claude.core.logging_setup import setup_logging
 
 app = typer.Typer(help="KamaClaude CLI", add_completion=False)
 core_app = typer.Typer(help="Manage the core daemon", no_args_is_help=True)
 app.add_typer(core_app, name="core")
+session_app = typer.Typer(help="List, create and close persistent Sessions", no_args_is_help=True)
+app.add_typer(session_app, name="session")
 
 
 class TraceLayer(StrEnum):
@@ -58,12 +64,70 @@ def run(
 
 @app.command("chat", help="Start a multi-turn chat session")
 # 创建多轮聊天会话，复用 Core 的事件订阅和消息历史
-def chat() -> None:
+def chat(
+    session: Annotated[
+        str | None, typer.Option("--session", help="Open an existing Session")
+    ] = None,
+) -> None:
     from kama_claude.cli.commands.chat import cmd_chat
 
     config = get_config()
     setup_logging(config)
-    cmd_chat(config)
+    cmd_chat(config, session)
+
+
+def _session_request(method: str, params: dict[str, object]) -> None:
+    from kama_claude.cli.commands.session import request
+
+    try:
+        result = asyncio.run(request(get_config(), method, params))
+        typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
+    except (IpcError, OSError, RuntimeError, ValueError) as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+
+
+@session_app.command("list")
+def session_list() -> None:
+    _session_request("session.list", {})
+
+
+@session_app.command("create")
+def session_create(
+    title: Annotated[str, typer.Option("--title")] = "",
+    project_dir: Annotated[Path, typer.Option("--project-dir")] = Path("."),
+) -> None:
+    _session_request(
+        "session.create",
+        {"mode": "chat", "title": title, "project_dir": str(project_dir.resolve())},
+    )
+
+
+@session_app.command("close")
+def session_close(session_id: str) -> None:
+    _session_request("session.close", {"session_id": session_id})
+
+
+class RecoveryDecision(StrEnum):
+    resume = "resume"
+    pause = "pause"
+    abandon = "abandon"
+    replay = "replay"
+
+
+@app.command("resume", help="List interrupted Runs, or continue the specified Run")
+def resume(
+    run_id: Annotated[str | None, typer.Argument()] = None,
+    decision: Annotated[RecoveryDecision, typer.Option("--decision")] = RecoveryDecision.resume,
+    tool_use_id: Annotated[str | None, typer.Option("--tool-use-id")] = None,
+) -> None:
+    from kama_claude.cli.commands.session import resume as resume_async
+
+    try:
+        asyncio.run(resume_async(get_config(), run_id, decision.value, tool_use_id))
+    except (IpcError, OSError, RuntimeError, ValueError) as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(1) from exc
 
 
 @core_app.command("start", help="Start the daemon in the background")

@@ -4,6 +4,7 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from kama_claude.core.runtime import project_path
 from kama_claude.core.skills.loader import _valid_name
 
 
@@ -36,7 +37,7 @@ class AgentProfileLoader:
     def _search_paths(self, name: str) -> list[Path]:
         builtin = self._BUILTIN_DIR / f"{name}.toml"
         global_ = Path("~/.kama/agents").expanduser() / f"{name}.toml"
-        local = Path(".kama/agents") / f"{name}.toml"
+        local = project_path(".kama/agents") / f"{name}.toml"
         return [local, global_, builtin]
 
     # 解析 TOML 角色配置文件

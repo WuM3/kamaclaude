@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -66,14 +67,21 @@ class CompactionResult:
 class Compactor:
     # 初始化压缩器，绑定事件总线、session 目录和 session ID
     def __init__(
-        self, bus: EventBus, session_dir: Path, session_id: str, *,
-        tool_result_limit: int = 8_000, tool_result_keep: int = 4_000,
+        self,
+        bus: EventBus,
+        session_dir: Path,
+        session_id: str,
+        *,
+        tool_result_limit: int = 8_000,
+        tool_result_keep: int = 4_000,
+        persist: Callable[[ExecutionContext], Awaitable[None]] | None = None,
     ) -> None:
         self._bus = bus
         self._session_dir = session_dir
         self._session_id = session_id
         self._tool_result_limit = tool_result_limit
         self._tool_result_keep = tool_result_keep
+        self._persist = persist
 
     # 压缩 ExecutionContext.messages，就地替换消息列表并写 summary 文件
     async def compact(
@@ -86,10 +94,19 @@ class Compactor:
         if result is None:
             return None
 
+        previous = context.messages
+        # 摘要就是 result.summary_text；用它替换原消息列表，不再接着保留内存中的那大段旧消息。
         context.messages = [
             {"role": "user", "content": result.summary_text},
             {"role": "assistant", "content": "Understood, I'll continue from this summary."},
         ]
+        if self._persist is not None:
+            try:
+                # Runner 传来的回调是 journal.save(ctx, "compacted")：内存已替换，现在存数据库。
+                await self._persist(context)
+            except BaseException:
+                context.messages = previous
+                raise
         self._write_summary(result.summary_text)
         await self._bus.publish(
             ContextCompactedEvent(
@@ -102,8 +119,10 @@ class Compactor:
         )
         logger.info(
             "context compacted session=%s run=%s original≈%d summary=%d tokens",
-            self._session_id, context.run_id,
-            result.original_token_estimate, result.summary_tokens,
+            self._session_id,
+            context.run_id,
+            result.original_token_estimate,
+            result.summary_tokens,
         )
         return result
 
@@ -116,13 +135,17 @@ class Compactor:
     ) -> CompactionResult | None:
         from kama_claude.core.events.bus import EventBus as _Bus
 
-        original_estimate = sum(
-            len(str(m.get("content", ""))) for m in messages
-        ) // 4  # 粗略 token 估算（字符数 / 4）
+        original_estimate = (
+            sum(len(str(m.get("content", ""))) for m in messages) // 4
+        )  # 粗略 token 估算（字符数 / 4）
 
-        history_text = _messages_to_text(truncate_tool_results(
-            messages, limit=self._tool_result_limit, keep=self._tool_result_keep,
-        ))
+        history_text = _messages_to_text(
+            truncate_tool_results(
+                messages,
+                limit=self._tool_result_limit,
+                keep=self._tool_result_keep,
+            )
+        )
         prompt = _COMPACT_PROMPT
         if focus.strip():
             prompt += f"\n\nIMPORTANT: Pay special attention to: {focus.strip()}"
@@ -133,6 +156,7 @@ class Compactor:
 
         try:
             silent_bus = _Bus()
+            # 另请模型把已有对话写短；这次不提供工具，返回的文字才是后面要使用的摘要。
             response = await provider.chat(
                 messages=compress_request,
                 tool_schemas=[],
@@ -145,14 +169,22 @@ class Compactor:
             logger.exception("compactor: LLM call failed, skipping compaction")
             return None
 
+        # 摘要在这次模型返回时形成；summary_*.md 只是后续保存它的一份文件。
         summary_text = response.text.strip()
         if not summary_text or response.stop_reason != "end_turn" or response.tool_calls:
             logger.warning("compactor: incomplete or empty summary, skipping compaction")
             return None
-        if len(_messages_to_text([
-            {"role": "user", "content": summary_text},
-            {"role": "assistant", "content": "Understood, I'll continue from this summary."},
-        ])) >= len(history_text):
+        if len(
+            _messages_to_text(
+                [
+                    {"role": "user", "content": summary_text},
+                    {
+                        "role": "assistant",
+                        "content": "Understood, I'll continue from this summary.",
+                    },
+                ]
+            )
+        ) >= len(history_text):
             logger.info("compactor: summary is not shorter, preserving history")
             return None
 

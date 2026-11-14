@@ -59,8 +59,10 @@ async def test_replay_joins_live_without_gap_or_duplicates(
 
             # 在第一条历史事件入队后发布新事件，固定制造回放中的实时写入
             async def send(
-                connection: asyncio.StreamWriter, event: dict[str, Any],
-                *, sub_id: str | None = None,
+                connection: asyncio.StreamWriter,
+                event: dict[str, Any],
+                *,
+                sub_id: str | None = None,
             ) -> None:
                 await original(connection, event, sub_id=sub_id)
                 if interleave == "during_replay" and event["seq"] == 1:
@@ -68,7 +70,10 @@ async def test_replay_joins_live_without_gap_or_duplicates(
 
             monkeypatch.setattr(broadcaster, "send_replay", send)
             _, high = await EventReplay(path).send(
-                writer, broadcaster, ["*"], subscription_id=sub,
+                writer,
+                broadcaster,
+                ["*"],
+                subscription_id=sub,
             )
             broadcaster.activate(sub, "r1", high)
             await broadcaster.flush(writer)
@@ -166,13 +171,7 @@ async def runtime(
     core = CoreApp()
     core._config = KamaConfig(port=free_port)
     server = SocketServer("127.0.0.1", free_port, core._broadcaster)
-    server.register("core.ping", core._ping_handler)
-    server.register("agent.run", core._agent_run_handler)
-    server.register("event.subscribe", core._subscribe_handler)
-    server.register("session.create", core._session_create_handler)
-    server.register("session.send_message", core._session_send_handler)
-    server.register("session.get_history", core._session_history_handler)
-    server.register("session.close", core._session_close_handler)
+    core._register_handlers(server)
     await server.start()
     try:
         yield core, free_port
@@ -191,20 +190,15 @@ async def test_tui_goal_input_submits_over_ipc(runtime: tuple[CoreApp, int]) -> 
     core, port = runtime
     app = KamaTuiApp("127.0.0.1", port)
     async with app.run_test() as pilot:
-        for _ in range(100):
-            await pilot.pause(0.01)
-            if app._client is not None:
-                break
-        assert app._client is not None
+        await asyncio.wait_for(app._connected.wait(), 10)
+        assert app._client is not None, str(app.query_one("#header").content)
         goal = app.query_one("#prompt", ChatTextArea)
         goal.text = "Finish this task."
         goal.focus()
         await pilot.press("enter")
-        for _ in range(100):
-            await pilot.pause(0.01)
-            if core._current_run_task is not None and core._current_run_task.done():
-                if app._last_run_id in app._last_sequences:
-                    break
+        assert app._send_task is not None
+        await asyncio.wait_for(app._send_task, 10)
+        await pilot.pause(0.1)
         assert core._current_run_task is not None
         assert core._current_run_task.result() == app._last_run_id
         assert goal.text == ""
@@ -242,7 +236,7 @@ async def test_tui_reconnect_resumes_after_last_sequence() -> None:
 
     server = await asyncio.start_server(handle, "127.0.0.1", 0)
     async with server:
-        app = KamaTuiApp("127.0.0.1", server.sockets[0].getsockname()[1])
+        app = KamaTuiApp("127.0.0.1", server.sockets[0].getsockname()[1], replay_run_id="r1")
         app.RECONNECT_DELAY = 0.01
         original = app._handle_event
 
@@ -269,7 +263,8 @@ async def test_tui_reconnect_resumes_after_last_sequence() -> None:
 # 功能：S3 同时托管多个运行，各自拥有独立事件文件和序号
 # 设计：通过真实 TCP 提交两个目标，让模型同时等待后放行，检查生命周期及落盘隔离
 async def test_concurrent_runs_have_isolated_events(
-    runtime: tuple[CoreApp, int], monkeypatch: pytest.MonkeyPatch,
+    runtime: tuple[CoreApp, int],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from kama_claude.core import runner
 
@@ -280,8 +275,13 @@ async def test_concurrent_runs_have_isolated_events(
     class WaitingProvider(EndProvider):
         # 等待两个运行均已进入模型调用，保证测试覆盖真正重叠的执行
         async def chat(
-            self, messages: list[dict[str, object]], tool_schemas: list[dict[str, object]],
-            bus: EventBus, run_id: str, *, step: int = 0,
+            self,
+            messages: list[dict[str, object]],
+            tool_schemas: list[dict[str, object]],
+            bus: EventBus,
+            run_id: str,
+            *,
+            step: int = 0,
             system: str | None = None,
         ) -> LlmResponse:
             entered.put_nowait(run_id)
@@ -307,7 +307,8 @@ async def test_concurrent_runs_have_isolated_events(
             events = [
                 json.loads(line)
                 for line in next(Path("sessions").glob(f"*/runs/{run_id}/events.jsonl"))
-                .read_text(encoding="utf-8").splitlines()
+                .read_text(encoding="utf-8")
+                .splitlines()
             ]
             assert {event["run_id"] for event in events} == {run_id}
             assert [event["seq"] for event in events] == list(range(1, len(events) + 1))
@@ -367,7 +368,7 @@ async def test_run_outlives_submitting_client(
         assert (await observer.send_command("core.ping", {"client": "observer"}))["uptime_ms"] >= 0
         release.set()
         await asyncio.wait_for(finished.wait(), 2)
-        assert core._current_run_task.result() == result["run_id"]
+        assert await asyncio.shield(core._current_run_task) == result["run_id"]
     finally:
         release.set()
         await observer.close()

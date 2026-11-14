@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 # active：刚创建；running：正在处理一条消息；waiting_for_input：本轮结束；closed：已关闭。
 # 这是会话状态；Run 自己另有 success/failed 等执行结果，两者不能互相替代。
-SessionStatus = Literal["active", "running", "waiting_for_input", "closed"]
+SessionStatus = Literal["active", "running", "waiting_for_input", "closed", "interrupted", "paused"]
 SessionMode = Literal["one_shot", "chat"]
 
 
@@ -20,6 +21,7 @@ class Session(BaseModel):
     created_at: str
     updated_at: str
     run_ids: list[str] = Field(default_factory=list)
+    project_dir: str = Field(default_factory=lambda: str(Path.cwd()))
 
     # 将 Session 转为可写入 meta.json 的普通 dict
     def to_dict(self) -> dict[str, Any]:

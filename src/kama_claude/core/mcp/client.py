@@ -6,7 +6,10 @@ import logging
 import os
 import shutil
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
+
+from kama_claude.core.processes.manager import ManagedProcess, start_managed
 
 log = logging.getLogger(__name__)
 
@@ -35,7 +38,7 @@ class McpClient:
     # 复用一条 stdio 或裸 TCP NDJSON 连接；锁保护完整的请求和响应交互。
     def __init__(self) -> None:
         self._id = 0
-        self._proc: asyncio.subprocess.Process | None = None
+        self._proc: ManagedProcess | None = None
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._lock = asyncio.Lock()
@@ -52,14 +55,12 @@ class McpClient:
             async with asyncio.timeout(self._REQUEST_TIMEOUT):
                 # Windows 的 npx/npm 常由 .cmd 提供，按 PATH/PATHEXT 解析实际入口。
                 executable = shutil.which(command) or command
-                self._proc = await asyncio.create_subprocess_exec(
-                    executable,
-                    *args,
+                # 本地 MCP 服务也经 Worker 启动，例如 python my_mcp_server.py；不局限于 cmd.exe。
+                self._proc = await start_managed(
+                    [executable, *args],
+                    cwd=Path.cwd(),
+                    stdio=True,
                     env={**os.environ, **(env or {})},
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    limit=self._STREAM_LIMIT,
                 )
                 self._reader, self._writer = self._proc.stdout, self._proc.stdin
                 self._stderr_task = asyncio.create_task(self._drain_stderr())
@@ -70,6 +71,7 @@ class McpClient:
 
     # 连接约定使用换行 JSON 的专用 TCP 服务，不执行 HTTP 请求。
     async def connect_tcp(self, host: str, port: int) -> None:
+        # 这里连接已经运行的服务，不启动本地程序，因此不需要 Worker。
         try:
             async with asyncio.timeout(self._REQUEST_TIMEOUT):
                 self._reader, self._writer = await asyncio.open_connection(

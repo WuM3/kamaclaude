@@ -22,9 +22,10 @@ class McpTool(BaseTool):
         self._tool_def = tool_def
         self.name = f"{server_name}__{tool_def.name}"
         self.description = tool_def.description or f"MCP tool from {server_name}"
-        self.input_schema: dict[str, Any] = (
-            tool_def.input_schema or {"type": "object", "properties": {}}
-        )
+        self.input_schema: dict[str, Any] = tool_def.input_schema or {
+            "type": "object",
+            "properties": {},
+        }
 
     # 调用 MCP server 上的工具，连接不可用或工具执行失败时返回 is_error=True
     async def invoke(self, params: dict[str, object]) -> ToolResult:
@@ -36,6 +37,7 @@ class McpTool(BaseTool):
                 content=f"mcp server '{self._server_name}' unavailable: {exc}",
                 is_error=True,
                 error_type="runtime_error",
+                outcome_unknown=True,
             )
         except McpToolError as exc:
             return ToolResult(

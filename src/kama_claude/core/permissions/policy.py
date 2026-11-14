@@ -14,12 +14,12 @@ class PermissionDecision(StrEnum):
 
 # 检测 bash 命令是否操作 cwd 之外路径的正则规则列表（强制触发 ASK，不可被 allow_patterns 绕过）
 OUTSIDE_CWD_HEURISTICS: list[str] = [
-    r'''(^|[\s"'=<>|;&(])[/\\]''',       # 绝对路径，包括引号内路径、紧跟重定向的路径
-    r'''(^|[\s"'=<>|;&(])[A-Za-z]:''',    # Windows 盘符路径，如 C:\\Users 或 C:/Users
-    r'''(^|[\s"'=<>|;&(])~''',            # 用户目录
-    r'''(^|[\s"'=<>|;&(/\\])\.\.(?=$|[/\\\s"'<>|;&)])''',  # ../ 和 src/../../
+    r"""(^|[\s"'=<>|;&(])[/\\]""",  # 绝对路径，包括引号内路径、紧跟重定向的路径
+    r"""(^|[\s"'=<>|;&(])[A-Za-z]:""",  # Windows 盘符路径，如 C:\\Users 或 C:/Users
+    r"""(^|[\s"'=<>|;&(])~""",  # 用户目录
+    r"""(^|[\s"'=<>|;&(/\\])\.\.(?=$|[/\\\s"'<>|;&)])""",  # ../ 和 src/../../
     r"\$\{?(HOME|PWD|OLDPWD|USERPROFILE|HOMEDRIVE|HOMEPATH)\b",
-    r"(^|\s|;|&&|\|\|)cd(\s|$)",        # 显式切换目录
+    r"(^|\s|;|&&|\|\|)cd(\s|$)",  # 显式切换目录
 ]
 
 _OUTSIDE_CWD_RE: list[re.Pattern[str]] = [re.compile(p) for p in OUTSIDE_CWD_HEURISTICS]
@@ -39,11 +39,12 @@ class ToolPolicy:
 
 
 DEFAULT_POLICIES: dict[str, ToolPolicy] = {
-    "bash":       ToolPolicy(default=PermissionDecision.ASK),
+    "shell": ToolPolicy(default=PermissionDecision.ASK),
+    "bash": ToolPolicy(default=PermissionDecision.ASK),
     "write_file": ToolPolicy(default=PermissionDecision.ASK),
-    "read_file":  ToolPolicy(default=PermissionDecision.ALLOW),
-    "list_dir":   ToolPolicy(default=PermissionDecision.ALLOW),
-    "note_save":  ToolPolicy(default=PermissionDecision.ALLOW),
+    "read_file": ToolPolicy(default=PermissionDecision.ALLOW),
+    "list_dir": ToolPolicy(default=PermissionDecision.ALLOW),
+    "note_save": ToolPolicy(default=PermissionDecision.ALLOW),
 }
 
 # 未在 DEFAULT_POLICIES 中登记的工具的兜底策略
@@ -51,11 +52,12 @@ _UNKNOWN_TOOL_DEFAULT = PermissionDecision.ASK
 
 # bash 参数中展示用的关键字段映射
 _PREVIEW_KEY: dict[str, str] = {
-    "bash":       "command",
-    "read_file":  "path",
+    "shell": "command",
+    "bash": "command",
+    "read_file": "path",
     "write_file": "path",
-    "list_dir":   "path",
-    "note_save":  "content",
+    "list_dir": "path",
+    "note_save": "content",
 }
 _PREVIEW_MAX = 60
 
@@ -84,7 +86,7 @@ def evaluate(
     if policy is None:
         return _UNKNOWN_TOOL_DEFAULT
 
-    command = str(params.get("command", "")) if tool_name == "bash" else ""
+    command = str(params.get("command", "")) if tool_name in ("bash", "shell") else ""
 
     # Tier 1: deny_patterns (bash only)
     if command:

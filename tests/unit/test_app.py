@@ -47,7 +47,9 @@ async def test_run_registers_ping_and_stops_on_cancellation(
         with pytest.raises(asyncio.CancelledError):
             await task
 
-    assert server.register.call_count == 9
+    assert server.register.call_count == 14
+    server.register.assert_any_call("run.resume", app._run_resume_handler)
+    server.register.assert_any_call("session.list", app._session_list_handler)
     server.register.assert_any_call("core.ping", app._ping_handler)
     server.register.assert_any_call("agent.run", app._agent_run_handler)
     server.register.assert_any_call("event.subscribe", app._subscribe_handler)

@@ -24,13 +24,27 @@ class PlannedProvider:
 
     # 每轮确认上一次工具结果已经回流，随后请求下一个工具或返回最终答案
     async def chat(
-        self, messages: list[dict[str, object]], tool_schemas: list[dict[str, object]],
-        bus: EventBus, run_id: str, *, step: int = 0,
+        self,
+        messages: list[dict[str, object]],
+        tool_schemas: list[dict[str, object]],
+        bus: EventBus,
+        run_id: str,
+        *,
+        step: int = 0,
         system: str | None = None,
     ) -> LlmResponse:
         assert {schema["name"] for schema in tool_schemas} == {
-            "read_file", "bash", "write_file", "list_dir",
-            "task_create", "task_update", "task_list", "task_get", "spawn_agent", "agent_result",
+            "read_file",
+            "bash",
+            "shell",
+            "write_file",
+            "list_dir",
+            "task_create",
+            "task_update",
+            "task_list",
+            "task_get",
+            "spawn_agent",
+            "agent_result",
         }
         assert step == self.index + 1
         if self.index:
@@ -51,7 +65,8 @@ class PlannedProvider:
 # 功能：S3 的八种工具通过真实 AgentLoop 执行，任务依赖与最终结果都能持久化
 # 设计：用固定模型响应代替旧版 task.* IPC 假设，覆盖任务内化、工具结果回流和 Trace 接线
 async def test_agent_task_graph_and_all_eight_tools(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.chdir(tmp_path)
     calls = [
@@ -79,8 +94,11 @@ async def test_agent_task_graph_and_all_eight_tools(
     await trace.start()
     try:
         runner = AgentRunner(
-            KamaConfig(), provider=provider, runs_dir=tmp_path / "runs",
-            extra_handlers=[collect], trace=trace,
+            KamaConfig(),
+            provider=provider,
+            runs_dir=tmp_path / "runs",
+            extra_handlers=[collect],
+            trace=trace,
         )
         outcome = await runner.run_and_capture("完成两项有依赖的任务", run_id="s3-graph")
     finally:
@@ -95,10 +113,15 @@ async def test_agent_task_graph_and_all_eight_tools(
     assert (tmp_path / "结果.txt").read_text(encoding="utf-8") == "你好，S3"
     run_path = tmp_path / "runs" / "s3-graph"
     for task_id in (1, 2):
-        task = json.loads((run_path / ".tasks" / f"task_{task_id}.json").read_text(encoding="utf-8"))
+        task = json.loads(
+            (run_path / ".tasks" / f"task_{task_id}.json").read_text(encoding="utf-8")
+        )
         assert task["status"] == "completed"
         assert task["blocked_by"] == []
-    events = [json.loads(line) for line in (run_path / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+    events = [
+        json.loads(line)
+        for line in (run_path / "events.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
     assert events[-1]["type"] == "run.finished"
     assert events[-1]["steps"] == len(calls) + 1
     assert {event["tool_name"] for event in events if event["type"] == "tool.call_finished"} == {
@@ -115,7 +138,8 @@ async def test_agent_task_graph_and_all_eight_tools(
 # 功能：任务工具的无效依赖错误会返回模型，Agent 仍可继续正常结束
 # 设计：请求不存在的前置任务，检查工具错误事件、模型看到的 is_error 和最终运行状态
 async def test_task_dependency_error_returns_to_model(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.chdir(tmp_path)
     provider = PlannedProvider(
@@ -123,7 +147,8 @@ async def test_task_dependency_error_returns_to_model(
         allow_errors=True,
     )
     context = await AgentRunner(KamaConfig(), provider=provider, runs_dir=tmp_path / "runs").run(
-        "检查无效依赖", run_id="invalid-dependency",
+        "检查无效依赖",
+        run_id="invalid-dependency",
     )
     assert context.status == "success"
     assert provider.results[0]["is_error"] is True
@@ -131,7 +156,8 @@ async def test_task_dependency_error_returns_to_model(
     events = [
         json.loads(line)
         for line in (tmp_path / "runs" / "invalid-dependency" / "events.jsonl")
-        .read_text(encoding="utf-8").splitlines()
+        .read_text(encoding="utf-8")
+        .splitlines()
     ]
     assert any(event["type"] == "tool.call_failed" for event in events)
     assert events[-1]["type"] == "run.finished"
@@ -139,23 +165,31 @@ async def test_task_dependency_error_returns_to_model(
 
 
 async def test_blocked_status_error_returns_to_model_and_can_be_corrected(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    provider = PlannedProvider([
-        ToolCallBlock("a", "task_create", {"subject": "准备数据"}),
-        ToolCallBlock("b", "task_create", {"subject": "写报告", "blocked_by": [1]}),
-        ToolCallBlock("blocked", "task_update", {"task_id": 2, "status": "in_progress"}),
-        ToolCallBlock("ready", "task_update", {"task_id": 1, "status": "completed"}),
-        ToolCallBlock("retry", "task_update", {"task_id": 2, "status": "in_progress"}),
-        ToolCallBlock("done", "task_update", {"task_id": 2, "status": "completed"}),
-    ], allow_errors=True)
+    provider = PlannedProvider(
+        [
+            ToolCallBlock("a", "task_create", {"subject": "准备数据"}),
+            ToolCallBlock("b", "task_create", {"subject": "写报告", "blocked_by": [1]}),
+            ToolCallBlock("blocked", "task_update", {"task_id": 2, "status": "in_progress"}),
+            ToolCallBlock("ready", "task_update", {"task_id": 1, "status": "completed"}),
+            ToolCallBlock("retry", "task_update", {"task_id": 2, "status": "in_progress"}),
+            ToolCallBlock("done", "task_update", {"task_id": 2, "status": "completed"}),
+        ],
+        allow_errors=True,
+    )
     result = await AgentRunner(
-        KamaConfig(), provider=provider, runs_dir=tmp_path / "runs",
+        KamaConfig(),
+        provider=provider,
+        runs_dir=tmp_path / "runs",
     ).run("先准备数据，再写报告", run_id="repaired-plan")
     assert result.status == "success"
     assert provider.results[2]["is_error"] is True
     assert "blocked by" in provider.results[2]["content"]
     assert not provider.results[4].get("is_error")
-    task = json.loads((tmp_path / "runs/repaired-plan/.tasks/task_2.json").read_text(encoding="utf-8"))
+    task = json.loads(
+        (tmp_path / "runs/repaired-plan/.tasks/task_2.json").read_text(encoding="utf-8")
+    )
     assert task["status"] == "completed"

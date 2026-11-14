@@ -7,10 +7,16 @@
 - TCP loopback `127.0.0.1:7437` (override via `KAMA_HOST` / `KAMA_PORT`)
 - Each message is one `\n`-terminated JSON line (NDJSON)
 - Commands use JSON-RPC 2.0; agent runs execute in the daemon process
-- Events use JSON-RPC `event.push` notifications and are persisted to events.jsonl
+- Events use JSON-RPC `event.push`; SQLite is authoritative and events.jsonl is an observational export
 - Models use strict validation and reject unknown fields
 
 - Each run event has an increasing `seq`; `after_seq` resumes replay without duplicates
+
+- Session subscriptions use `scope=session:<id>` and `after_event_id`; event_id is a durable global cursor. Session lifecycle events have their own sequence.
+- Switching subscriptions uses event.unsubscribe, a session.get_history snapshot, then event.subscribe after the snapshot cursor.
+- session.send_message request_id is stable across retries; reusing it with different content is rejected.
+- session.get_history is display history; interrupted execution resumes from a Run checkpoint, including partial tool batches.
+- Exiting a client disconnects it. session.close explicitly closes a Session; session.open reopens chat history without reviving terminal Runs.
 
 ## Commands
 
@@ -195,6 +201,7 @@ All commands are sent as JSON-RPC 2.0 requests. The top-level `method` field is 
 | `scope` | `string` | no |
 | `replay_from_run` | `string | null` | no |
 | `after_seq` | `integer` | no |
+| `after_event_id` | `integer` | no |
 
 ```json
 {
@@ -235,6 +242,12 @@ All commands are sent as JSON-RPC 2.0 requests. The top-level `method` field is 
       "default": 0,
       "minimum": 0,
       "title": "After Seq",
+      "type": "integer"
+    },
+    "after_event_id": {
+      "default": 0,
+      "minimum": 0,
+      "title": "After Event Id",
       "type": "integer"
     }
   },
@@ -315,6 +328,7 @@ All commands are sent as JSON-RPC 2.0 requests. The top-level `method` field is 
 | `type` | `string` | no |
 | `mode` | `string` | no |
 | `title` | `string` | no |
+| `project_dir` | `string | null` | no |
 
 ```json
 {
@@ -339,6 +353,18 @@ All commands are sent as JSON-RPC 2.0 requests. The top-level `method` field is 
       "default": "",
       "title": "Title",
       "type": "string"
+    },
+    "project_dir": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Project Dir"
     }
   },
   "title": "SessionCreateCommand",
@@ -380,7 +406,9 @@ All commands are sent as JSON-RPC 2.0 requests. The top-level `method` field is 
         "active",
         "running",
         "waiting_for_input",
-        "closed"
+        "closed",
+        "interrupted",
+        "paused"
       ],
       "title": "Status",
       "type": "string"
@@ -415,6 +443,7 @@ All commands are sent as JSON-RPC 2.0 requests. The top-level `method` field is 
 | `type` | `string` | no |
 | `session_id` | `string` | yes |
 | `content` | `string` | yes |
+| `request_id` | `string | null` | no |
 
 ```json
 {
@@ -433,6 +462,20 @@ All commands are sent as JSON-RPC 2.0 requests. The top-level `method` field is 
     "content": {
       "title": "Content",
       "type": "string"
+    },
+    "request_id": {
+      "anyOf": [
+        {
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Request Id"
     }
   },
   "required": [
@@ -529,6 +572,13 @@ All commands are sent as JSON-RPC 2.0 requests. The top-level `method` field is 
 |---|---|---|
 | `messages` | `array` | yes |
 | `status` | `string` | yes |
+| `event_cursor` | `integer` | no |
+| `run_ids` | `array` | no |
+| `run_sequences` | `object` | no |
+| `pending_events` | `array` | no |
+| `message_runs` | `array` | no |
+| `context_pct` | `number` | no |
+| `subagents` | `array` | no |
 
 ```json
 {
@@ -547,10 +597,59 @@ All commands are sent as JSON-RPC 2.0 requests. The top-level `method` field is 
         "active",
         "running",
         "waiting_for_input",
-        "closed"
+        "closed",
+        "interrupted",
+        "paused"
       ],
       "title": "Status",
       "type": "string"
+    },
+    "event_cursor": {
+      "default": 0,
+      "title": "Event Cursor",
+      "type": "integer"
+    },
+    "run_ids": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Run Ids",
+      "type": "array"
+    },
+    "run_sequences": {
+      "additionalProperties": {
+        "type": "integer"
+      },
+      "title": "Run Sequences",
+      "type": "object"
+    },
+    "pending_events": {
+      "items": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "title": "Pending Events",
+      "type": "array"
+    },
+    "message_runs": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Message Runs",
+      "type": "array"
+    },
+    "context_pct": {
+      "default": 0.0,
+      "title": "Context Pct",
+      "type": "number"
+    },
+    "subagents": {
+      "items": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "title": "Subagents",
+      "type": "array"
     }
   },
   "required": [
@@ -607,7 +706,9 @@ All commands are sent as JSON-RPC 2.0 requests. The top-level `method` field is 
         "active",
         "running",
         "waiting_for_input",
-        "closed"
+        "closed",
+        "interrupted",
+        "paused"
       ],
       "title": "Status",
       "type": "string"
@@ -682,6 +783,665 @@ All commands are sent as JSON-RPC 2.0 requests. The top-level `method` field is 
     "saved_tokens"
   ],
   "title": "SessionCompactResult",
+  "type": "object"
+}
+```
+
+## S8 Session and Recovery Commands
+
+Methods: session.list, session.open, event.unsubscribe, run.list, run.resume.
+
+run.resume retains the original Run ID and step budget. Unknown effects pause; Replay requires an exact tool_use_id, is audited once, and still passes ordinary validation/permission checks.
+
+### SessionListCommand
+
+| Field | Type | Required |
+|---|---|---|
+| `type` | `string` | no |
+
+```json
+{
+  "additionalProperties": false,
+  "properties": {
+    "type": {
+      "const": "session.list",
+      "default": "session.list",
+      "title": "Type",
+      "type": "string"
+    }
+  },
+  "title": "SessionListCommand",
+  "type": "object"
+}
+```
+### SessionListResult
+
+| Field | Type | Required |
+|---|---|---|
+| `sessions` | `array` | yes |
+
+```json
+{
+  "additionalProperties": false,
+  "properties": {
+    "sessions": {
+      "items": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "title": "Sessions",
+      "type": "array"
+    }
+  },
+  "required": [
+    "sessions"
+  ],
+  "title": "SessionListResult",
+  "type": "object"
+}
+```
+### SessionOpenCommand
+
+| Field | Type | Required |
+|---|---|---|
+| `type` | `string` | no |
+| `session_id` | `string` | yes |
+
+```json
+{
+  "additionalProperties": false,
+  "properties": {
+    "type": {
+      "const": "session.open",
+      "default": "session.open",
+      "title": "Type",
+      "type": "string"
+    },
+    "session_id": {
+      "title": "Session Id",
+      "type": "string"
+    }
+  },
+  "required": [
+    "session_id"
+  ],
+  "title": "SessionOpenCommand",
+  "type": "object"
+}
+```
+### SessionOpenResult
+
+| Field | Type | Required |
+|---|---|---|
+| `session` | `object` | yes |
+
+```json
+{
+  "additionalProperties": false,
+  "properties": {
+    "session": {
+      "additionalProperties": true,
+      "title": "Session",
+      "type": "object"
+    }
+  },
+  "required": [
+    "session"
+  ],
+  "title": "SessionOpenResult",
+  "type": "object"
+}
+```
+### EventUnsubscribeCommand
+
+| Field | Type | Required |
+|---|---|---|
+| `type` | `string` | no |
+| `subscription_id` | `string` | yes |
+
+```json
+{
+  "additionalProperties": false,
+  "properties": {
+    "type": {
+      "const": "event.unsubscribe",
+      "default": "event.unsubscribe",
+      "title": "Type",
+      "type": "string"
+    },
+    "subscription_id": {
+      "title": "Subscription Id",
+      "type": "string"
+    }
+  },
+  "required": [
+    "subscription_id"
+  ],
+  "title": "EventUnsubscribeCommand",
+  "type": "object"
+}
+```
+### EventUnsubscribeResult
+
+| Field | Type | Required |
+|---|---|---|
+| `removed` | `boolean` | yes |
+
+```json
+{
+  "additionalProperties": false,
+  "properties": {
+    "removed": {
+      "title": "Removed",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "removed"
+  ],
+  "title": "EventUnsubscribeResult",
+  "type": "object"
+}
+```
+### RunListCommand
+
+| Field | Type | Required |
+|---|---|---|
+| `type` | `string` | no |
+| `session_id` | `string | null` | no |
+
+```json
+{
+  "additionalProperties": false,
+  "properties": {
+    "type": {
+      "const": "run.list",
+      "default": "run.list",
+      "title": "Type",
+      "type": "string"
+    },
+    "session_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Session Id"
+    }
+  },
+  "title": "RunListCommand",
+  "type": "object"
+}
+```
+### RunListResult
+
+| Field | Type | Required |
+|---|---|---|
+| `runs` | `array` | yes |
+
+```json
+{
+  "additionalProperties": false,
+  "properties": {
+    "runs": {
+      "items": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "title": "Runs",
+      "type": "array"
+    }
+  },
+  "required": [
+    "runs"
+  ],
+  "title": "RunListResult",
+  "type": "object"
+}
+```
+### RunResumeCommand
+
+| Field | Type | Required |
+|---|---|---|
+| `type` | `string` | no |
+| `run_id` | `string` | yes |
+| `decision` | `string` | no |
+| `tool_use_id` | `string | null` | no |
+| `session_id` | `string | null` | no |
+
+```json
+{
+  "additionalProperties": false,
+  "properties": {
+    "type": {
+      "const": "run.resume",
+      "default": "run.resume",
+      "title": "Type",
+      "type": "string"
+    },
+    "run_id": {
+      "title": "Run Id",
+      "type": "string"
+    },
+    "decision": {
+      "default": "resume",
+      "enum": [
+        "resume",
+        "pause",
+        "abandon",
+        "replay"
+      ],
+      "title": "Decision",
+      "type": "string"
+    },
+    "tool_use_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Tool Use Id"
+    },
+    "session_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Session Id"
+    }
+  },
+  "required": [
+    "run_id"
+  ],
+  "title": "RunResumeCommand",
+  "type": "object"
+}
+```
+### RunResumeResult
+
+| Field | Type | Required |
+|---|---|---|
+| `run_id` | `string` | yes |
+| `status` | `string` | yes |
+
+```json
+{
+  "additionalProperties": false,
+  "properties": {
+    "run_id": {
+      "title": "Run Id",
+      "type": "string"
+    },
+    "status": {
+      "title": "Status",
+      "type": "string"
+    }
+  },
+  "required": [
+    "run_id",
+    "status"
+  ],
+  "title": "RunResumeResult",
+  "type": "object"
+}
+```
+### PermissionRespondCommand
+
+| Field | Type | Required |
+|---|---|---|
+| `type` | `string` | no |
+| `tool_use_id` | `string` | yes |
+| `decision` | `string` | yes |
+| `session_id` | `string | null` | no |
+
+```json
+{
+  "additionalProperties": false,
+  "properties": {
+    "type": {
+      "const": "permission.respond",
+      "default": "permission.respond",
+      "title": "Type",
+      "type": "string"
+    },
+    "tool_use_id": {
+      "title": "Tool Use Id",
+      "type": "string"
+    },
+    "decision": {
+      "enum": [
+        "allow_once",
+        "always_allow",
+        "deny_once",
+        "always_deny"
+      ],
+      "title": "Decision",
+      "type": "string"
+    },
+    "session_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Session Id"
+    }
+  },
+  "required": [
+    "tool_use_id",
+    "decision"
+  ],
+  "title": "PermissionRespondCommand",
+  "type": "object"
+}
+```
+### PermissionRespondResult
+
+| Field | Type | Required |
+|---|---|---|
+| `ok` | `boolean` | no |
+
+```json
+{
+  "additionalProperties": false,
+  "properties": {
+    "ok": {
+      "default": true,
+      "title": "Ok",
+      "type": "boolean"
+    }
+  },
+  "title": "PermissionRespondResult",
+  "type": "object"
+}
+```
+### RunInterruptedEvent
+
+| Field | Type | Required |
+|---|---|---|
+| `seq` | `integer` | no |
+| `event_id` | `integer` | no |
+| `session_id` | `string` | no |
+| `type` | `string` | no |
+| `run_id` | `string` | yes |
+| `reason` | `string` | yes |
+| `steps` | `integer` | yes |
+| `ts` | `string` | yes |
+
+```json
+{
+  "additionalProperties": false,
+  "properties": {
+    "seq": {
+      "default": 0,
+      "title": "Seq",
+      "type": "integer"
+    },
+    "event_id": {
+      "default": 0,
+      "title": "Event Id",
+      "type": "integer"
+    },
+    "session_id": {
+      "default": "",
+      "title": "Session Id",
+      "type": "string"
+    },
+    "type": {
+      "const": "run.interrupted",
+      "default": "run.interrupted",
+      "title": "Type",
+      "type": "string"
+    },
+    "run_id": {
+      "title": "Run Id",
+      "type": "string"
+    },
+    "reason": {
+      "title": "Reason",
+      "type": "string"
+    },
+    "steps": {
+      "title": "Steps",
+      "type": "integer"
+    },
+    "ts": {
+      "title": "Ts",
+      "type": "string"
+    }
+  },
+  "required": [
+    "run_id",
+    "reason",
+    "steps",
+    "ts"
+  ],
+  "title": "RunInterruptedEvent",
+  "type": "object"
+}
+```
+### PermissionRequestedEvent
+
+| Field | Type | Required |
+|---|---|---|
+| `seq` | `integer` | no |
+| `event_id` | `integer` | no |
+| `session_id` | `string` | yes |
+| `type` | `string` | no |
+| `run_id` | `string` | yes |
+| `tool_use_id` | `string` | yes |
+| `tool_name` | `string` | yes |
+| `params` | `object` | yes |
+| `param_preview` | `string` | yes |
+| `ts` | `string` | yes |
+
+```json
+{
+  "additionalProperties": false,
+  "properties": {
+    "seq": {
+      "default": 0,
+      "title": "Seq",
+      "type": "integer"
+    },
+    "event_id": {
+      "default": 0,
+      "title": "Event Id",
+      "type": "integer"
+    },
+    "session_id": {
+      "title": "Session Id",
+      "type": "string"
+    },
+    "type": {
+      "const": "permission.requested",
+      "default": "permission.requested",
+      "title": "Type",
+      "type": "string"
+    },
+    "run_id": {
+      "title": "Run Id",
+      "type": "string"
+    },
+    "tool_use_id": {
+      "title": "Tool Use Id",
+      "type": "string"
+    },
+    "tool_name": {
+      "title": "Tool Name",
+      "type": "string"
+    },
+    "params": {
+      "additionalProperties": true,
+      "title": "Params",
+      "type": "object"
+    },
+    "param_preview": {
+      "title": "Param Preview",
+      "type": "string"
+    },
+    "ts": {
+      "title": "Ts",
+      "type": "string"
+    }
+  },
+  "required": [
+    "session_id",
+    "run_id",
+    "tool_use_id",
+    "tool_name",
+    "params",
+    "param_preview",
+    "ts"
+  ],
+  "title": "PermissionRequestedEvent",
+  "type": "object"
+}
+```
+### PermissionGrantedEvent
+
+| Field | Type | Required |
+|---|---|---|
+| `seq` | `integer` | no |
+| `event_id` | `integer` | no |
+| `session_id` | `string` | no |
+| `type` | `string` | no |
+| `run_id` | `string` | yes |
+| `tool_use_id` | `string` | yes |
+| `decision` | `string` | yes |
+| `ts` | `string` | yes |
+
+```json
+{
+  "additionalProperties": false,
+  "properties": {
+    "seq": {
+      "default": 0,
+      "title": "Seq",
+      "type": "integer"
+    },
+    "event_id": {
+      "default": 0,
+      "title": "Event Id",
+      "type": "integer"
+    },
+    "session_id": {
+      "default": "",
+      "title": "Session Id",
+      "type": "string"
+    },
+    "type": {
+      "const": "permission.granted",
+      "default": "permission.granted",
+      "title": "Type",
+      "type": "string"
+    },
+    "run_id": {
+      "title": "Run Id",
+      "type": "string"
+    },
+    "tool_use_id": {
+      "title": "Tool Use Id",
+      "type": "string"
+    },
+    "decision": {
+      "title": "Decision",
+      "type": "string"
+    },
+    "ts": {
+      "title": "Ts",
+      "type": "string"
+    }
+  },
+  "required": [
+    "run_id",
+    "tool_use_id",
+    "decision",
+    "ts"
+  ],
+  "title": "PermissionGrantedEvent",
+  "type": "object"
+}
+```
+### PermissionDeniedEvent
+
+| Field | Type | Required |
+|---|---|---|
+| `seq` | `integer` | no |
+| `event_id` | `integer` | no |
+| `session_id` | `string` | no |
+| `type` | `string` | no |
+| `run_id` | `string` | yes |
+| `tool_use_id` | `string` | yes |
+| `decision` | `string` | yes |
+| `ts` | `string` | yes |
+
+```json
+{
+  "additionalProperties": false,
+  "properties": {
+    "seq": {
+      "default": 0,
+      "title": "Seq",
+      "type": "integer"
+    },
+    "event_id": {
+      "default": 0,
+      "title": "Event Id",
+      "type": "integer"
+    },
+    "session_id": {
+      "default": "",
+      "title": "Session Id",
+      "type": "string"
+    },
+    "type": {
+      "const": "permission.denied",
+      "default": "permission.denied",
+      "title": "Type",
+      "type": "string"
+    },
+    "run_id": {
+      "title": "Run Id",
+      "type": "string"
+    },
+    "tool_use_id": {
+      "title": "Tool Use Id",
+      "type": "string"
+    },
+    "decision": {
+      "title": "Decision",
+      "type": "string"
+    },
+    "ts": {
+      "title": "Ts",
+      "type": "string"
+    }
+  },
+  "required": [
+    "run_id",
+    "tool_use_id",
+    "decision",
+    "ts"
+  ],
+  "title": "PermissionDeniedEvent",
   "type": "object"
 }
 ```
@@ -770,6 +1530,8 @@ CoreStartedEvent is a reserved model; Core currently logs startup without publis
 | Field | Type | Required |
 |---|---|---|
 | `seq` | `integer` | no |
+| `event_id` | `integer` | no |
+| `session_id` | `string` | no |
 | `type` | `string` | no |
 | `listen_addr` | `string` | yes |
 | `version` | `string` | yes |
@@ -782,6 +1544,16 @@ CoreStartedEvent is a reserved model; Core currently logs startup without publis
       "default": 0,
       "title": "Seq",
       "type": "integer"
+    },
+    "event_id": {
+      "default": 0,
+      "title": "Event Id",
+      "type": "integer"
+    },
+    "session_id": {
+      "default": "",
+      "title": "Session Id",
+      "type": "string"
     },
     "type": {
       "const": "core.started",
@@ -816,6 +1588,8 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 | Field | Type | Required |
 |---|---|---|
 | `seq` | `integer` | no |
+| `event_id` | `integer` | no |
+| `session_id` | `string` | no |
 | `type` | `string` | no |
 | `run_id` | `string` | yes |
 | `goal` | `string` | yes |
@@ -829,6 +1603,16 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
       "default": 0,
       "title": "Seq",
       "type": "integer"
+    },
+    "event_id": {
+      "default": 0,
+      "title": "Event Id",
+      "type": "integer"
+    },
+    "session_id": {
+      "default": "",
+      "title": "Session Id",
+      "type": "string"
     },
     "type": {
       "const": "run.started",
@@ -875,6 +1659,8 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 | Field | Type | Required |
 |---|---|---|
 | `seq` | `integer` | no |
+| `event_id` | `integer` | no |
+| `session_id` | `string` | no |
 | `type` | `string` | no |
 | `run_id` | `string` | yes |
 | `status` | `string` | yes |
@@ -890,6 +1676,16 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
       "default": 0,
       "title": "Seq",
       "type": "integer"
+    },
+    "event_id": {
+      "default": 0,
+      "title": "Event Id",
+      "type": "integer"
+    },
+    "session_id": {
+      "default": "",
+      "title": "Session Id",
+      "type": "string"
     },
     "type": {
       "const": "run.finished",
@@ -955,6 +1751,8 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 | Field | Type | Required |
 |---|---|---|
 | `seq` | `integer` | no |
+| `event_id` | `integer` | no |
+| `session_id` | `string` | no |
 | `type` | `string` | no |
 | `run_id` | `string` | yes |
 | `step` | `integer` | yes |
@@ -968,6 +1766,16 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
       "default": 0,
       "title": "Seq",
       "type": "integer"
+    },
+    "event_id": {
+      "default": 0,
+      "title": "Event Id",
+      "type": "integer"
+    },
+    "session_id": {
+      "default": "",
+      "title": "Session Id",
+      "type": "string"
     },
     "type": {
       "const": "step.started",
@@ -1014,6 +1822,8 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 | Field | Type | Required |
 |---|---|---|
 | `seq` | `integer` | no |
+| `event_id` | `integer` | no |
+| `session_id` | `string` | no |
 | `type` | `string` | no |
 | `run_id` | `string` | yes |
 | `step` | `integer` | yes |
@@ -1027,6 +1837,16 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
       "default": 0,
       "title": "Seq",
       "type": "integer"
+    },
+    "event_id": {
+      "default": 0,
+      "title": "Event Id",
+      "type": "integer"
+    },
+    "session_id": {
+      "default": "",
+      "title": "Session Id",
+      "type": "string"
     },
     "type": {
       "const": "step.finished",
@@ -1073,6 +1893,8 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 | Field | Type | Required |
 |---|---|---|
 | `seq` | `integer` | no |
+| `event_id` | `integer` | no |
+| `session_id` | `string` | no |
 | `type` | `string` | no |
 | `run_id` | `string` | yes |
 | `tool_use_id` | `string` | yes |
@@ -1088,6 +1910,16 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
       "default": 0,
       "title": "Seq",
       "type": "integer"
+    },
+    "event_id": {
+      "default": 0,
+      "title": "Event Id",
+      "type": "integer"
+    },
+    "session_id": {
+      "default": "",
+      "title": "Session Id",
+      "type": "string"
     },
     "type": {
       "const": "tool.call_started",
@@ -1149,6 +1981,8 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 | Field | Type | Required |
 |---|---|---|
 | `seq` | `integer` | no |
+| `event_id` | `integer` | no |
+| `session_id` | `string` | no |
 | `type` | `string` | no |
 | `run_id` | `string` | yes |
 | `tool_use_id` | `string` | yes |
@@ -1165,6 +1999,16 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
       "default": 0,
       "title": "Seq",
       "type": "integer"
+    },
+    "event_id": {
+      "default": 0,
+      "title": "Event Id",
+      "type": "integer"
+    },
+    "session_id": {
+      "default": "",
+      "title": "Session Id",
+      "type": "string"
     },
     "type": {
       "const": "tool.call_finished",
@@ -1228,6 +2072,8 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 | Field | Type | Required |
 |---|---|---|
 | `seq` | `integer` | no |
+| `event_id` | `integer` | no |
+| `session_id` | `string` | no |
 | `type` | `string` | no |
 | `run_id` | `string` | yes |
 | `tool_use_id` | `string` | yes |
@@ -1247,6 +2093,16 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
       "default": 0,
       "title": "Seq",
       "type": "integer"
+    },
+    "event_id": {
+      "default": 0,
+      "title": "Event Id",
+      "type": "integer"
+    },
+    "session_id": {
+      "default": "",
+      "title": "Session Id",
+      "type": "string"
     },
     "type": {
       "const": "tool.call_failed",
@@ -1328,6 +2184,8 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 | Field | Type | Required |
 |---|---|---|
 | `seq` | `integer` | no |
+| `event_id` | `integer` | no |
+| `session_id` | `string` | no |
 | `type` | `string` | no |
 | `run_id` | `string` | yes |
 | `model` | `string` | yes |
@@ -1342,6 +2200,16 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
       "default": 0,
       "title": "Seq",
       "type": "integer"
+    },
+    "event_id": {
+      "default": 0,
+      "title": "Event Id",
+      "type": "integer"
+    },
+    "session_id": {
+      "default": "",
+      "title": "Session Id",
+      "type": "string"
     },
     "type": {
       "const": "llm.model_selected",
@@ -1394,6 +2262,8 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 | Field | Type | Required |
 |---|---|---|
 | `seq` | `integer` | no |
+| `event_id` | `integer` | no |
+| `session_id` | `string` | no |
 | `type` | `string` | no |
 | `run_id` | `string` | yes |
 | `token` | `string` | yes |
@@ -1407,6 +2277,16 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
       "default": 0,
       "title": "Seq",
       "type": "integer"
+    },
+    "event_id": {
+      "default": 0,
+      "title": "Event Id",
+      "type": "integer"
+    },
+    "session_id": {
+      "default": "",
+      "title": "Session Id",
+      "type": "string"
     },
     "type": {
       "const": "llm.token",
@@ -1453,6 +2333,8 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 | Field | Type | Required |
 |---|---|---|
 | `seq` | `integer` | no |
+| `event_id` | `integer` | no |
+| `session_id` | `string` | no |
 | `type` | `string` | no |
 | `run_id` | `string` | yes |
 | `step` | `integer` | yes |
@@ -1467,6 +2349,16 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
       "default": 0,
       "title": "Seq",
       "type": "integer"
+    },
+    "event_id": {
+      "default": 0,
+      "title": "Event Id",
+      "type": "integer"
+    },
+    "session_id": {
+      "default": "",
+      "title": "Session Id",
+      "type": "string"
     },
     "type": {
       "const": "llm.stream_reset",
@@ -1507,6 +2399,8 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 | Field | Type | Required |
 |---|---|---|
 | `seq` | `integer` | no |
+| `event_id` | `integer` | no |
+| `session_id` | `string` | no |
 | `type` | `string` | no |
 | `run_id` | `string` | yes |
 | `input_tokens` | `integer` | yes |
@@ -1524,6 +2418,16 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
       "default": 0,
       "title": "Seq",
       "type": "integer"
+    },
+    "event_id": {
+      "default": 0,
+      "title": "Event Id",
+      "type": "integer"
+    },
+    "session_id": {
+      "default": "",
+      "title": "Session Id",
+      "type": "string"
     },
     "type": {
       "const": "llm.usage",
@@ -1593,6 +2497,8 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 | Field | Type | Required |
 |---|---|---|
 | `seq` | `integer` | no |
+| `event_id` | `integer` | no |
+| `session_id` | `string` | no |
 | `type` | `string` | no |
 | `run_id` | `string` | yes |
 | `level` | `string` | yes |
@@ -1608,6 +2514,16 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
       "default": 0,
       "title": "Seq",
       "type": "integer"
+    },
+    "event_id": {
+      "default": 0,
+      "title": "Event Id",
+      "type": "integer"
+    },
+    "session_id": {
+      "default": "",
+      "title": "Session Id",
+      "type": "string"
     },
     "type": {
       "const": "log.line",
@@ -1667,8 +2583,10 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 
 | Field | Type | Required |
 |---|---|---|
-| `type` | `string` | no |
+| `seq` | `integer` | no |
+| `event_id` | `integer` | no |
 | `session_id` | `string` | yes |
+| `type` | `string` | no |
 | `mode` | `string` | yes |
 | `ts` | `string` | yes |
 
@@ -1676,14 +2594,24 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 {
   "additionalProperties": false,
   "properties": {
+    "seq": {
+      "default": 0,
+      "title": "Seq",
+      "type": "integer"
+    },
+    "event_id": {
+      "default": 0,
+      "title": "Event Id",
+      "type": "integer"
+    },
+    "session_id": {
+      "title": "Session Id",
+      "type": "string"
+    },
     "type": {
       "const": "session.created",
       "default": "session.created",
       "title": "Type",
-      "type": "string"
-    },
-    "session_id": {
-      "title": "Session Id",
       "type": "string"
     },
     "mode": {
@@ -1720,8 +2648,10 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 
 | Field | Type | Required |
 |---|---|---|
-| `type` | `string` | no |
+| `seq` | `integer` | no |
+| `event_id` | `integer` | no |
 | `session_id` | `string` | yes |
+| `type` | `string` | no |
 | `content` | `string` | yes |
 | `run_id` | `string | null` | no |
 | `ts` | `string` | yes |
@@ -1730,14 +2660,24 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 {
   "additionalProperties": false,
   "properties": {
+    "seq": {
+      "default": 0,
+      "title": "Seq",
+      "type": "integer"
+    },
+    "event_id": {
+      "default": 0,
+      "title": "Event Id",
+      "type": "integer"
+    },
+    "session_id": {
+      "title": "Session Id",
+      "type": "string"
+    },
     "type": {
       "const": "session.message_received",
       "default": "session.message_received",
       "title": "Type",
-      "type": "string"
-    },
-    "session_id": {
-      "title": "Session Id",
       "type": "string"
     },
     "content": {
@@ -1786,8 +2726,10 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 
 | Field | Type | Required |
 |---|---|---|
-| `type` | `string` | no |
+| `seq` | `integer` | no |
+| `event_id` | `integer` | no |
 | `session_id` | `string` | yes |
+| `type` | `string` | no |
 | `last_run_id` | `string` | yes |
 | `ts` | `string` | yes |
 
@@ -1795,14 +2737,24 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 {
   "additionalProperties": false,
   "properties": {
+    "seq": {
+      "default": 0,
+      "title": "Seq",
+      "type": "integer"
+    },
+    "event_id": {
+      "default": 0,
+      "title": "Event Id",
+      "type": "integer"
+    },
+    "session_id": {
+      "title": "Session Id",
+      "type": "string"
+    },
     "type": {
       "const": "session.waiting_for_input",
       "default": "session.waiting_for_input",
       "title": "Type",
-      "type": "string"
-    },
-    "session_id": {
-      "title": "Session Id",
       "type": "string"
     },
     "last_run_id": {
@@ -1839,22 +2791,34 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 
 | Field | Type | Required |
 |---|---|---|
-| `type` | `string` | no |
+| `seq` | `integer` | no |
+| `event_id` | `integer` | no |
 | `session_id` | `string` | yes |
+| `type` | `string` | no |
 | `ts` | `string` | yes |
 
 ```json
 {
   "additionalProperties": false,
   "properties": {
+    "seq": {
+      "default": 0,
+      "title": "Seq",
+      "type": "integer"
+    },
+    "event_id": {
+      "default": 0,
+      "title": "Event Id",
+      "type": "integer"
+    },
+    "session_id": {
+      "title": "Session Id",
+      "type": "string"
+    },
     "type": {
       "const": "session.resumed",
       "default": "session.resumed",
       "title": "Type",
-      "type": "string"
-    },
-    "session_id": {
-      "title": "Session Id",
       "type": "string"
     },
     "ts": {
@@ -1885,22 +2849,34 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 
 | Field | Type | Required |
 |---|---|---|
-| `type` | `string` | no |
+| `seq` | `integer` | no |
+| `event_id` | `integer` | no |
 | `session_id` | `string` | yes |
+| `type` | `string` | no |
 | `ts` | `string` | yes |
 
 ```json
 {
   "additionalProperties": false,
   "properties": {
+    "seq": {
+      "default": 0,
+      "title": "Seq",
+      "type": "integer"
+    },
+    "event_id": {
+      "default": 0,
+      "title": "Event Id",
+      "type": "integer"
+    },
+    "session_id": {
+      "title": "Session Id",
+      "type": "string"
+    },
     "type": {
       "const": "session.closed",
       "default": "session.closed",
       "title": "Type",
-      "type": "string"
-    },
-    "session_id": {
-      "title": "Session Id",
       "type": "string"
     },
     "ts": {
@@ -1932,8 +2908,9 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 | Field | Type | Required |
 |---|---|---|
 | `seq` | `integer` | no |
-| `type` | `string` | no |
+| `event_id` | `integer` | no |
 | `session_id` | `string` | yes |
+| `type` | `string` | no |
 | `run_id` | `string` | yes |
 | `original_tokens` | `integer` | yes |
 | `summary_tokens` | `integer` | yes |
@@ -1948,14 +2925,19 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
       "title": "Seq",
       "type": "integer"
     },
+    "event_id": {
+      "default": 0,
+      "title": "Event Id",
+      "type": "integer"
+    },
+    "session_id": {
+      "title": "Session Id",
+      "type": "string"
+    },
     "type": {
       "const": "context.compacted",
       "default": "context.compacted",
       "title": "Type",
-      "type": "string"
-    },
-    "session_id": {
-      "title": "Session Id",
       "type": "string"
     },
     "run_id": {
@@ -1994,6 +2976,8 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 | Field | Type | Required |
 |---|---|---|
 | `seq` | `integer` | no |
+| `event_id` | `integer` | no |
+| `session_id` | `string` | no |
 | `type` | `string` | no |
 | `skill_name` | `string` | yes |
 | `arguments` | `string` | yes |
@@ -2008,6 +2992,16 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
       "default": 0,
       "title": "Seq",
       "type": "integer"
+    },
+    "event_id": {
+      "default": 0,
+      "title": "Event Id",
+      "type": "integer"
+    },
+    "session_id": {
+      "default": "",
+      "title": "Session Id",
+      "type": "string"
     },
     "type": {
       "const": "skill.invoked",
@@ -2048,6 +3042,8 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 | Field | Type | Required |
 |---|---|---|
 | `seq` | `integer` | no |
+| `event_id` | `integer` | no |
+| `session_id` | `string` | no |
 | `type` | `string` | no |
 | `run_id` | `string` | yes |
 | `parent_run_id` | `string` | yes |
@@ -2062,6 +3058,16 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
       "default": 0,
       "title": "Seq",
       "type": "integer"
+    },
+    "event_id": {
+      "default": 0,
+      "title": "Event Id",
+      "type": "integer"
+    },
+    "session_id": {
+      "default": "",
+      "title": "Session Id",
+      "type": "string"
     },
     "type": {
       "const": "subagent.started",
@@ -2102,6 +3108,8 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 | Field | Type | Required |
 |---|---|---|
 | `seq` | `integer` | no |
+| `event_id` | `integer` | no |
+| `session_id` | `string` | no |
 | `type` | `string` | no |
 | `run_id` | `string` | yes |
 | `parent_run_id` | `string` | yes |
@@ -2116,6 +3124,16 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
       "default": 0,
       "title": "Seq",
       "type": "integer"
+    },
+    "event_id": {
+      "default": 0,
+      "title": "Event Id",
+      "type": "integer"
+    },
+    "session_id": {
+      "default": "",
+      "title": "Session Id",
+      "type": "string"
     },
     "type": {
       "const": "subagent.finished",
@@ -2161,3 +3179,9 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 | -32602 | Invalid Params | Parameter validation failed |
 | -32603 | Internal Error | Handler raised an unhandled exception |
 | -32000 | Run Already Active | Another run is already in progress |
+| -32010 | Session Not Found | Unknown Session ID |
+| -32011 | Session Closed | Open the Session first |
+| -32012 | Session Busy | Another foreground Run/compact/recovery owns the Session |
+| -32013 | Recovery Required | Resume/abandon the interrupted Run or resolve unknown effects |
+| -32014 | Run Not Found | Unknown Run ID |
+| -32030 | Storage Unavailable | Durable state could not be read/committed; execution stopped |

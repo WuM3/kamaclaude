@@ -1,6 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from kama_claude.core.persistence.database import Database
 
 from kama_claude.core.context import ExecutionContext
 
@@ -8,9 +13,24 @@ from kama_claude.core.context import ExecutionContext
 # 管理后台 subagent 任务的生命周期：注册、查询、批量取消
 class BackgroundTaskRegistry:
     # 保存任务与业务上下文，结果在当前会话关闭前可查询。
-    def __init__(self) -> None:
+    def __init__(self, *, database: Database | None = None, session_id: str = "") -> None:
         self._tasks: dict[str, tuple[asyncio.Task[None], ExecutionContext]] = {}
         self._closing = False
+        self.database, self.session_id = database, session_id
+        self.resumer: Callable[[str], Awaitable[None]] | None = None
+
+    def persisted(self, run_id: str) -> dict[str, Any] | None:
+        # Core 重启后内存 Task 可能不存在，仍可查数据库中的后台子任务结果。
+        # 同时核验 Session 归属，防止另一个会话只凭 Run ID 领取结果。
+        row = self.database.get_run(run_id) if self.database else None
+        if (
+            row is None
+            or row["session_id"] != self.session_id
+            or not row["parent_run_id"]
+            or not row["metadata"].get("background")
+        ):
+            return None
+        return row
 
     # 注册一个后台任务及其执行上下文
     def register(

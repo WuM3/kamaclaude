@@ -73,6 +73,27 @@ class IpcEventBroadcaster:
             if sender.task is not asyncio.current_task():
                 sender.task.cancel()
 
+    def unsubscribe_id(self, writer: asyncio.StreamWriter, subscription_id: str) -> bool:
+        previous = len(self._subscriptions)
+        self._subscriptions = [
+            sub
+            for sub in self._subscriptions
+            if not (sub.writer is writer and sub.sub_id == subscription_id)
+        ]
+        return len(self._subscriptions) != previous
+
+    def activate_session(self, sub_id: str, high_watermark: int) -> None:
+        # 回放时先缓冲实时事件；历史发送完后，只补发其最大 event_id 之后的部分。
+        # 这样回放和实时推送交界处既不漏发，也不把同一事件重复显示。
+        for sub in self._subscriptions:
+            if sub.sub_id == sub_id:
+                sub.paused = False
+                pending, sub.pending = sub.pending, []
+                for event in pending:
+                    if event.get("event_id", 0) > high_watermark:
+                        self._enqueue(sub.writer, event, sub_id=sub_id)
+                return
+
     # 发送队列逐条写出；异常与超时只关闭当前连接
     async def _send_loop(self, sender: _Sender) -> None:
         try:
@@ -118,7 +139,11 @@ class IpcEventBroadcaster:
 
     # 实时发布只入队；队列满时断开慢客户端，保留其他订阅者的完整事件
     def _enqueue(
-        self, writer: asyncio.StreamWriter, event: dict[str, Any], *, sub_id: str | None = None,
+        self,
+        writer: asyncio.StreamWriter,
+        event: dict[str, Any],
+        *,
+        sub_id: str | None = None,
     ) -> None:
         sender = self._senders.get(writer)
         if sender is None:
@@ -132,13 +157,18 @@ class IpcEventBroadcaster:
 
     # 回放采用有界等待施加背压，不能无限占用内存
     async def send_replay(
-        self, writer: asyncio.StreamWriter, event: dict[str, Any], *, sub_id: str | None = None,
+        self,
+        writer: asyncio.StreamWriter,
+        event: dict[str, Any],
+        *,
+        sub_id: str | None = None,
     ) -> None:
         sender = self._senders.get(writer)
         if sender is None:
             raise ConnectionError("replay client disconnected")
         await asyncio.wait_for(
-            sender.queue.put((self._encode(event), event, sub_id)), self._drain_timeout,
+            sender.queue.put((self._encode(event), event, sub_id)),
+            self._drain_timeout,
         )
 
     # 回放结束后按高水位过滤重复实时事件，再恢复实时推送
@@ -160,7 +190,7 @@ class IpcEventBroadcaster:
         for sub in list(self._subscriptions):
             if not self._matches_topic(data.get("type", ""), sub.topics):
                 continue
-            if not self._matches_scope(data.get("run_id"), sub.scope):
+            if not self._matches_scope(data.get("run_id"), sub.scope, data.get("session_id")):
                 continue
             if sub.paused:
                 if len(sub.pending) >= self._queue_size:
@@ -194,5 +224,9 @@ class IpcEventBroadcaster:
 
     # 按全局或单次运行范围筛选实时事件
     @staticmethod
-    def _matches_scope(run_id: str | None, scope: str) -> bool:
-        return scope == "global" or (scope.startswith("run:") and run_id == scope[4:])
+    def _matches_scope(run_id: str | None, scope: str, session_id: str | None = None) -> bool:
+        return (
+            scope == "global"
+            or (scope.startswith("run:") and run_id == scope[4:])
+            or (scope.startswith("session:") and session_id == scope[8:])
+        )

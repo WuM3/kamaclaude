@@ -127,7 +127,8 @@ async def test_run_started_event_published(tmp_path: Path) -> None:
 async def test_run_finished_event_published_on_success(tmp_path: Path) -> None:
     events = await _run(tmp_path=tmp_path)
     finished = next(
-        (e for e in events if e.type == "run.finished"), None  # type: ignore[attr-defined]
+        (e for e in events if e.type == "run.finished"),
+        None,  # type: ignore[attr-defined]
     )
     assert finished is not None
     assert finished.status == "success"  # type: ignore[attr-defined]
@@ -250,7 +251,10 @@ async def test_cancelled_run_persists_closing_events_and_reraises(tmp_path: Path
     files = list(tmp_path.rglob("events.jsonl"))
     events = [json.loads(line) for line in files[0].read_text(encoding="utf-8").splitlines()]
     assert [e["type"] for e in events] == [
-        "run.started", "step.started", "step.finished", "run.finished",
+        "run.started",
+        "step.started",
+        "step.finished",
+        "run.finished",
     ]
     assert events[-1]["reason"] == "cancelled"
     assert events[-1]["status"] == "failed"
@@ -390,14 +394,23 @@ async def test_session_messages_persist_before_next_model_request(tmp_path: Path
 
     class IncrementalProvider:
         async def chat(
-            self, messages: list[dict[str, object]], tool_schemas: list[dict[str, object]],
-            bus: EventBus, run_id: str, *, step: int = 0, system: str | None = None,
+            self,
+            messages: list[dict[str, object]],
+            tool_schemas: list[dict[str, object]],
+            bus: EventBus,
+            run_id: str,
+            *,
+            step: int = 0,
+            system: str | None = None,
         ) -> LlmResponse:
             if step == 1:
-                return LlmResponse(stop_reason="tool_use", tool_calls=[
-                    ToolCallBlock("n1", "note_save", {"content": "使用 Python 3.12"}),
-                    ToolCallBlock("n2", "note_save", {"content": "使用 PowerShell"}),
-                ])
+                return LlmResponse(
+                    stop_reason="tool_use",
+                    tool_calls=[
+                        ToolCallBlock("n1", "note_save", {"content": "使用 Python 3.12"}),
+                        ToolCallBlock("n2", "note_save", {"content": "使用 PowerShell"}),
+                    ],
+                )
             entered.set()
             await release.wait()
             return LlmResponse(stop_reason="end_turn", text="已记录")
@@ -423,34 +436,64 @@ async def test_session_messages_persist_before_next_model_request(tmp_path: Path
     assert finished_threads == [messages]
     assert len(messages) == 4  # 当前 user 和模型/工具消息均只写入一次。
     assert messages[-1] == {
-        "role": "assistant", "content": [{"type": "text", "text": "已记录"}],
+        "role": "assistant",
+        "content": [{"type": "text", "text": "已记录"}],
     }
-    rows = [json.loads(line) for line in (store.session_dir(session.id) / "thread.jsonl").read_text("utf-8").splitlines()]
+    rows = [
+        json.loads(line)
+        for line in (store.session_dir(session.id) / "thread.jsonl").read_text("utf-8").splitlines()
+    ]
     assert {row["run_id"] for row in rows} == {"r1"}
 
 
 @pytest.mark.parametrize("mode", [None, "one_shot"])
 # 功能：验证单次运行包含 S7 子 Agent 工具，但不会暴露聊天会话的笔记工具。
 # 设计：在提供者边界检查真实 Runner 的工具集合，覆盖无会话和 one_shot 两种入口。
-async def test_one_shot_and_plain_run_include_subagent_tools(tmp_path: Path, mode: str | None) -> None:
+async def test_one_shot_and_plain_run_include_subagent_tools(
+    tmp_path: Path, mode: str | None
+) -> None:
     from kama_claude.core.session.model import Session
     from kama_claude.core.session.store import SessionStore
 
     class ToolProvider(_EndTurnProvider):
         async def chat(
-            self, messages: list[dict[str, object]], tool_schemas: list[dict[str, object]],
-            bus: EventBus, run_id: str, *, step: int = 0, system: str | None = None,
+            self,
+            messages: list[dict[str, object]],
+            tool_schemas: list[dict[str, object]],
+            bus: EventBus,
+            run_id: str,
+            *,
+            step: int = 0,
+            system: str | None = None,
         ) -> LlmResponse:
             assert {schema["name"] for schema in tool_schemas} == {
-                "read_file", "list_dir", "write_file", "bash", "task_create", "task_update",
-                "task_list", "task_get", "spawn_agent", "agent_result",
+                "read_file",
+                "list_dir",
+                "write_file",
+                "bash",
+                "shell",
+                "task_create",
+                "task_update",
+                "task_list",
+                "task_get",
+                "spawn_agent",
+                "agent_result",
             }
             return LlmResponse(stop_reason="end_turn", text="done")
 
     store = SessionStore(tmp_path / "sessions") if mode else None
-    session = Session(
-        id="sess-1", mode="one_shot", status="running", title="", created_at="t", updated_at="t",
-    ) if mode else None
+    session = (
+        Session(
+            id="sess-1",
+            mode="one_shot",
+            status="running",
+            title="",
+            created_at="t",
+            updated_at="t",
+        )
+        if mode
+        else None
+    )
     if store is not None and session is not None:
         store.append_message(session.id, "user", "hello")
     runner = AgentRunner(_config(), provider=ToolProvider(), runs_dir=tmp_path / "runs")
@@ -459,7 +502,8 @@ async def test_one_shot_and_plain_run_include_subagent_tools(tmp_path: Path, mod
 
 
 async def test_cancelled_tool_batch_is_persisted_and_next_turn_can_continue(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from kama_claude.core.session.manager import SessionManager
     from kama_claude.core.session.store import SessionStore
@@ -477,15 +521,24 @@ async def test_cancelled_tool_batch_is_persisted_and_next_turn_can_continue(
         calls = 0
 
         async def chat(
-            self, messages: list[dict[str, object]], tool_schemas: list[dict[str, object]],
-            bus: EventBus, run_id: str, *, step: int = 0, system: str | None = None,
+            self,
+            messages: list[dict[str, object]],
+            tool_schemas: list[dict[str, object]],
+            bus: EventBus,
+            run_id: str,
+            *,
+            step: int = 0,
+            system: str | None = None,
         ) -> LlmResponse:
             self.calls += 1
             if self.calls == 1:
-                return LlmResponse(stop_reason="tool_use", tool_calls=[
-                    ToolCallBlock("saved", "note_save", {"content": "保留已保存的事实"}),
-                    ToolCallBlock("waiting", "bash", {"command": "test-wait"}),
-                ])
+                return LlmResponse(
+                    stop_reason="tool_use",
+                    tool_calls=[
+                        ToolCallBlock("saved", "note_save", {"content": "保留已保存的事实"}),
+                        ToolCallBlock("waiting", "bash", {"command": "test-wait"}),
+                    ],
+                )
             assert messages == [
                 {"role": "user", "content": "第一轮"},
                 {"role": "user", "content": "继续"},
@@ -506,7 +559,10 @@ async def test_cancelled_tool_batch_is_persisted_and_next_turn_can_continue(
         with pytest.raises(asyncio.CancelledError):
             await task
     assert session.status == "waiting_for_input"
-    rows = [json.loads(line) for line in (store.session_dir(session.id) / "thread.jsonl").read_text("utf-8").splitlines()]
+    rows = [
+        json.loads(line)
+        for line in (store.session_dir(session.id) / "thread.jsonl").read_text("utf-8").splitlines()
+    ]
     assert rows[-1]["content"] == [
         {"type": "tool_result", "tool_use_id": "saved", "content": "saved"},
     ]

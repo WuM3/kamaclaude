@@ -30,10 +30,20 @@ class AgentRunResult(ProtocolModel):
 
 class EventSubscribeCommand(ProtocolModel):
     type: Literal["event.subscribe"] = "event.subscribe"
-    topics: list[str]          # fnmatch 模式，如 ["step.*", "tool.*"]
-    scope: str = "global"      # "global" | "run:<run_id>"
+    topics: list[str]  # fnmatch 模式，如 ["step.*", "tool.*"]
+    scope: str = "global"  # "global" | "run:<run_id>"
     replay_from_run: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_-]+$")
     after_seq: int = Field(default=0, ge=0)  # 从该序号之后续传
+    after_event_id: int = Field(default=0, ge=0)
+
+
+class EventUnsubscribeCommand(ProtocolModel):
+    type: Literal["event.unsubscribe"] = "event.unsubscribe"
+    subscription_id: str
+
+
+class EventUnsubscribeResult(ProtocolModel):
+    removed: bool
 
 
 class EventSubscribeResult(ProtocolModel):
@@ -45,6 +55,7 @@ class SessionCreateCommand(ProtocolModel):
     type: Literal["session.create"] = "session.create"
     mode: SessionMode = "chat"
     title: str = ""
+    project_dir: str | None = None
 
 
 class SessionCreateResult(ProtocolModel):
@@ -56,6 +67,7 @@ class SessionSendMessageCommand(ProtocolModel):
     type: Literal["session.send_message"] = "session.send_message"
     session_id: str
     content: str
+    request_id: str | None = Field(default=None, min_length=1, max_length=200)
 
 
 class SessionSendMessageResult(ProtocolModel):
@@ -70,6 +82,52 @@ class SessionGetHistoryCommand(ProtocolModel):
 class SessionGetHistoryResult(ProtocolModel):
     messages: list[dict[str, Any]]
     status: SessionStatus
+    event_cursor: int = 0
+    run_ids: list[str] = Field(default_factory=list)
+    run_sequences: dict[str, int] = Field(default_factory=dict)
+    pending_events: list[dict[str, Any]] = Field(default_factory=list)
+    message_runs: list[str] = Field(default_factory=list)
+    context_pct: float = 0.0
+    subagents: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class SessionListCommand(ProtocolModel):
+    type: Literal["session.list"] = "session.list"
+
+
+class SessionListResult(ProtocolModel):
+    sessions: list[dict[str, Any]]
+
+
+class SessionOpenCommand(ProtocolModel):
+    type: Literal["session.open"] = "session.open"
+    session_id: str
+
+
+class SessionOpenResult(ProtocolModel):
+    session: dict[str, Any]
+
+
+class RunListCommand(ProtocolModel):
+    type: Literal["run.list"] = "run.list"
+    session_id: str | None = None
+
+
+class RunListResult(ProtocolModel):
+    runs: list[dict[str, Any]]
+
+
+class RunResumeCommand(ProtocolModel):
+    type: Literal["run.resume"] = "run.resume"
+    run_id: str
+    decision: Literal["resume", "pause", "abandon", "replay"] = "resume"
+    tool_use_id: str | None = None
+    session_id: str | None = None
+
+
+class RunResumeResult(ProtocolModel):
+    run_id: str
+    status: str
 
 
 class SessionCloseCommand(ProtocolModel):
@@ -85,6 +143,7 @@ class PermissionRespondCommand(ProtocolModel):
     type: Literal["permission.respond"] = "permission.respond"
     tool_use_id: str
     decision: Literal["allow_once", "always_allow", "deny_once", "always_deny"]
+    session_id: str | None = None
 
 
 class PermissionRespondResult(ProtocolModel):
@@ -112,6 +171,12 @@ Command = Annotated[
     | SessionGetHistoryCommand
     | SessionCloseCommand
     | PermissionRespondCommand
-    | SessionCompactCommand,
+    | SessionCompactCommand
+    | EventUnsubscribeCommand
+    | SessionListCommand
+    | SessionOpenCommand
+    | RunListCommand
+    | RunResumeCommand,
+    # S8 session/recovery operations share the same validated wire models.
     Discriminator("type"),
 ]

@@ -88,6 +88,7 @@ class AnthropicProvider:
             last["cache_control"] = {"type": "ephemeral"}
             tools = tools[:-1] + [last]
 
+        # Loop 传来本轮 messages 和拼好的 system 文字；这里把它们交给真实模型请求。
         kwargs: dict[str, object] = {
             "model": self._model,
             "max_tokens": 8192,
@@ -145,6 +146,7 @@ class AnthropicProvider:
         usage = final_message.usage
         cache_read: int = getattr(usage, "cache_read_input_tokens", 0) or 0
         cache_create: int = getattr(usage, "cache_creation_input_tokens", 0) or 0
+        # 当前代码用输入 token 数除以窗口大小作为水位，Loop 用它判断是否自动 compact。
         context_pct = min(1.0, max(0.0, usage.input_tokens / _context_window(self._model)))
 
         await bus.publish(

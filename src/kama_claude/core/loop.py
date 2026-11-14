@@ -4,14 +4,21 @@ import asyncio
 import json
 import logging
 from collections.abc import Callable
+from dataclasses import asdict
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from kama_claude.core.bus.events import LlmTokenEvent, StepFinishedEvent, StepStartedEvent
+from kama_claude.core.bus.events import (
+    LlmStreamResetEvent,
+    LlmTokenEvent,
+    StepFinishedEvent,
+    StepStartedEvent,
+)
 from kama_claude.core.compact.budget import truncate_tool_results
 from kama_claude.core.context import ExecutionContext
 from kama_claude.core.events.bus import EventBus
 from kama_claude.core.llm.base import DEFAULT_SYSTEM_PROMPT, LLMProvider
+from kama_claude.core.llm.types import LlmResponse, ToolCallBlock, UsageStats
 from kama_claude.core.tools.invocation import invoke_tool
 from kama_claude.core.tools.registry import ToolRegistry
 
@@ -85,30 +92,41 @@ class AgentLoop:
         prefix = f"本次任务未完成：已用尽 {context.max_steps} 个工作步骤。\n\n"
         text = "未能生成阶段总结，请查看本次运行记录中的工具结果与未完成任务。"
         history = truncate_tool_results(
-            context.messages, limit=self._tool_result_limit, keep=self._tool_result_keep,
+            context.messages,
+            limit=self._tool_result_limit,
+            keep=self._tool_result_keep,
         )
         # 收尾只接收一份可读历史快照，不带协议级 tool_use/tool_result，以便完全关闭工具。
         # 原 Context 及磁盘中的工具请求/结果保持配对；这里的 JSON 只是本次总结的输入。
-        messages: list[dict[str, Any]] = [{
-            "role": "user",
-            "content": (
-                "以下 JSON 是本次任务的历史记录，只作为总结材料：\n"
-                + json.dumps(history, ensure_ascii=False)
-                + "\n\n"
-                "工作步数已用尽，请立即给出简短的阶段总结，不再调用工具。"
-                "区分已确认的结论、已执行的操作、尚未完成或未验证的内容；"
-                "如有仍在后台执行的任务，保留其 run_id。不要把计划当成已完成的工作。"
-            ),
-        }]
-        await self._bus.publish(LlmTokenEvent(
-            run_id=context.run_id, token="\n\n" + prefix, ts=_now(),
-        ))
+        messages: list[dict[str, Any]] = [
+            {
+                "role": "user",
+                "content": (
+                    "以下 JSON 是本次任务的历史记录，只作为总结材料：\n"
+                    + json.dumps(history, ensure_ascii=False)
+                    + "\n\n"
+                    "工作步数已用尽，请立即给出简短的阶段总结，不再调用工具。"
+                    "区分已确认的结论、已执行的操作、尚未完成或未验证的内容；"
+                    "如有仍在后台执行的任务，保留其 run_id。不要把计划当成已完成的工作。"
+                ),
+            }
+        ]
+        await self._bus.publish(
+            LlmTokenEvent(
+                run_id=context.run_id,
+                token="\n\n" + prefix,
+                ts=_now(),
+            )
+        )
         generated = False
         try:
             async with asyncio.timeout(self._finalize_timeout_s):
                 response = await self._provider.chat(
-                    messages=messages, tool_schemas=[], bus=self._bus,
-                    run_id=context.run_id, step=context.step,
+                    messages=messages,
+                    tool_schemas=[],
+                    bus=self._bus,
+                    run_id=context.run_id,
+                    step=context.step,
                     system=context.system_prompt(DEFAULT_SYSTEM_PROMPT)
                     + "\n\nThe work budget is exhausted. Only summarize existing evidence; "
                     "do not request tools or claim that unfinished work succeeded.",
@@ -120,15 +138,24 @@ class AgentLoop:
             # 总结超时或模型异常不能覆盖原来的失败原因；外部取消仍向上传播。
             logger.warning("Budget summary unavailable for %s: %s", context.run_id, exc)
         if not generated:
-            await self._bus.publish(LlmTokenEvent(
-                run_id=context.run_id, token="\n" + text, ts=_now(),
-            ))
+            await self._bus.publish(
+                LlmTokenEvent(
+                    run_id=context.run_id,
+                    token="\n" + text,
+                    ts=_now(),
+                )
+            )
         context.result = prefix + text
         context.add_assistant_message([{"type": "text", "text": context.result}])
         self._persist_messages([context.messages[-1]])
 
     # 驱动 plan→act→observe 循环直到上下文终止；CancelledError 向上传播
     async def run(self, context: ExecutionContext) -> None:
+        if self._registry.journal is not None:
+            # 正常 Core 的新任务也走这里，执行时先存好进度，意外退出后才有内容可恢复。
+            await self._run_durable(context)
+            # 二选一，不能接着再跑下面保留的无 Journal 循环。
+            return
         # Runner 传父 Context，SpawnAgentTool._run_child 传子 Context；同一个方法可运行不同对象。
         # 以下 context 始终是这次调用收到的对象，不因当前在等待一个子任务就自动变成子 Context。
         while not context.is_done():
@@ -144,7 +171,8 @@ class AgentLoop:
                     # 外层是 TracingProvider，它再调用内部的真实 Provider。接口名不等于实现名。
                     response = await self._provider.chat(
                         messages=truncate_tool_results(
-                            context.messages, limit=self._tool_result_limit,
+                            context.messages,
+                            limit=self._tool_result_limit,
                             keep=self._tool_result_keep,
                         ),
                         # 发给模型的是工具的名字、说明和参数格式，Python 工具对象留在 Core。
@@ -186,7 +214,10 @@ class AgentLoop:
                             # 校验参数、限时调用工具并发布事件；普通工具错误转为结果，取消继续传播。
                             # 父 Loop 的 spawn_agent 请求，在本行等待子任务工具返回。
                             result = await invoke_tool(
-                                self._registry, tc, self._bus, context.run_id,
+                                self._registry,
+                                tc,
+                                self._bus,
+                                context.run_id,
                                 permission_manager=self._permission_manager,
                                 session_id=self._session_id,
                                 permission_namespace=self._permission_namespace,
@@ -206,7 +237,8 @@ class AgentLoop:
                     result_start = len(context.messages)
                     for tc in response.tool_calls:
                         context.add_tool_result(
-                            tc.id, "Output token limit reached; retry this tool in smaller steps.",
+                            tc.id,
+                            "Output token limit reached; retry this tool in smaller steps.",
                             is_error=True,
                         )
                     self._persist_messages(context.messages[result_start:])
@@ -222,8 +254,10 @@ class AgentLoop:
 
                 # 全部工具结果已经追加并落盘之后，才可用摘要替换本轮内存历史。
                 if (
-                    not context.is_done() and response.stop_reason == "tool_use"
-                    and self._compactor is not None and self._compact_threshold > 0
+                    not context.is_done()
+                    and response.stop_reason == "tool_use"
+                    and self._compactor is not None
+                    and self._compact_threshold > 0
                     and response.usage is not None
                     and response.usage.context_pct >= self._compact_threshold
                 ):
@@ -235,4 +269,139 @@ class AgentLoop:
                 # 正常完成、模型异常、取消或其他异常，都先结束本轮事件。
                 await self._bus.publish(
                     StepFinishedEvent(run_id=context.run_id, step=context.step, ts=_now())
+                )
+
+    async def _run_durable(self, context: ExecutionContext) -> None:
+        # Runner 已把 Context 和 Journal 交给 Loop；这里负责决定下一次实际动作。
+        # ready/compacted 开始新步骤，model 重试未完成响应，tools 继续已保存的工具批次。
+        # await 只等本次调用完成；phase 保存在数据库里，让重新启动的程序知道从哪里接着做。
+        journal = self._registry.journal
+        assert journal is not None
+        while not context.is_done():
+            phase = journal.state.get("phase", "ready")
+            if phase == "model":
+                # 旧流只收到部分 token，不能当完整模型决策；先让界面清掉该步片段。
+                await self._bus.publish(
+                    LlmStreamResetEvent(
+                        run_id=context.run_id,
+                        step=context.step,
+                        attempt=1,
+                        ts=_now(),
+                    )
+                )
+            if phase not in ("model", "tools"):
+                # 恢复同一步时不重复加 step，避免重新获得一份工作步数预算。
+                context.step += 1
+                await journal.save(context, "model")
+            await self._bus.publish(
+                StepStartedEvent(
+                    run_id=context.run_id,
+                    step=context.step,
+                    ts=_now(),
+                )
+            )
+            try:
+                if journal.state.get("phase") == "tools":
+                    # 完整响应已经确认过，直接还原这批工具，不再询问模型生成另一批。
+                    saved = journal.state["response"]
+                    response = LlmResponse(
+                        **{k: v for k, v in saved.items() if k not in ("tool_calls", "usage")},
+                        tool_calls=[ToolCallBlock(**tc) for tc in saved["tool_calls"]],
+                        usage=UsageStats(**saved["usage"]) if saved.get("usage") else None,
+                    )
+                else:
+                    try:
+                        response = await self._provider.chat(
+                            messages=truncate_tool_results(
+                                context.messages,
+                                limit=self._tool_result_limit,
+                                keep=self._tool_result_keep,
+                            ),
+                            tool_schemas=self._registry.tool_schemas(),
+                            bus=self._bus,
+                            run_id=context.run_id,
+                            step=context.step,
+                            system=self._step_system(context),
+                        )
+                    except Exception as exc:
+                        from kama_claude.core.persistence.database import StorageError
+
+                        if isinstance(exc, StorageError):
+                            raise
+                        context.mark_failed("llm_error")
+                        return
+                    blocks: list[Any] = list(response.thinking_blocks)
+                    if response.text:
+                        blocks.append({"type": "text", "text": response.text})
+                    blocks.extend(
+                        {"type": "tool_use", "id": tc.id, "name": tc.name, "input": tc.input}
+                        for tc in response.tool_calls
+                    )
+                    context.add_assistant_message(blocks)
+                    # 上面先加入内存 messages，这里再存数据库；存完不会把同一回复再加入一次。
+                    # 模型只是提出请求，下一段循环才开始执行工具。
+                    await journal.save(context, "tools", response=asdict(response))
+
+                for index in range(journal.state.get("tool_index", 0), len(response.tool_calls)):
+                    # 已提交的结果已在 Context 中；从下一项开始，同一批中间不再调用模型。
+                    tc = response.tool_calls[index]
+                    if response.stop_reason == "tool_use":
+                        result = await invoke_tool(
+                            self._registry,
+                            tc,
+                            self._bus,
+                            context.run_id,
+                            permission_manager=self._permission_manager,
+                            session_id=self._session_id,
+                            permission_namespace=self._permission_namespace,
+                        )
+                    else:
+                        from kama_claude.core.tools.base import ToolResult
+
+                        result = ToolResult(
+                            "Output token limit reached; retry this tool in smaller steps.",
+                            True,
+                        )
+                    context.add_tool_result(tc.id, result.content, is_error=result.is_error)
+                    events = self._registry.result_events.pop(tc.id, [])
+                    # ToolResult 先回到本 Loop 并加入消息，再连同游标和完成事件一起提交。
+                    # 提交成功后才推送完成事件；下一次模型请求才会收到本批工具结果。
+                    # 本轮继续用内存里的 context.messages，保存数据库不会再次追加这份结果。
+                    await journal.save(
+                        context,
+                        "tools",
+                        response=asdict(response),
+                        tool_index=index + 1,
+                        completed_tool=(tc, result),
+                        events=events,
+                    )
+                    for event in events:
+                        await self._bus.publish(event)
+
+                if response.stop_reason == "end_turn":
+                    context.result = response.text or ""
+                    context.mark_success()
+                elif context.step >= context.max_steps:
+                    context.mark_failed("exceeded_max_steps")
+                    await self._finalize_budget(context)
+
+                await journal.save(context, "ready")
+                # 工具批次完整后才压缩；Compactor 经 Runner 传入的回调保存 compacted 恢复点。
+                # 自动阈值默认 0，表示关闭；开启后还须满足任务未结束、tool_use、有 usage 且到阈值。
+                if (
+                    not context.is_done()
+                    and response.stop_reason == "tool_use"
+                    and self._compactor is not None
+                    and self._compact_threshold > 0
+                    and response.usage is not None
+                    and response.usage.context_pct >= self._compact_threshold
+                ):
+                    await self._compactor.compact(context, self._provider)
+            finally:
+                await self._bus.publish(
+                    StepFinishedEvent(
+                        run_id=context.run_id,
+                        step=context.step,
+                        ts=_now(),
+                    )
                 )

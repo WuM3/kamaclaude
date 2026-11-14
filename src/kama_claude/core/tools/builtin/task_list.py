@@ -11,6 +11,7 @@ class TaskListParams(BaseModel):
 
 
 class TaskListTool(BaseTool):
+    recovery_safe = True
     params_model = TaskListParams
     retry_safe = True
     name = "task_list"

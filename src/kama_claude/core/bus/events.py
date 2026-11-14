@@ -9,6 +9,8 @@ from kama_claude.core.bus.base import ProtocolModel
 
 class SequencedEvent(ProtocolModel):
     seq: int = 0
+    event_id: int = 0
+    session_id: str = ""
 
 
 class CoreStartedEvent(SequencedEvent):
@@ -123,14 +125,14 @@ class LogLineEvent(SequencedEvent):
     ts: str
 
 
-class SessionCreatedEvent(ProtocolModel):
+class SessionCreatedEvent(SequencedEvent):
     type: Literal["session.created"] = "session.created"
     session_id: str
     mode: str
     ts: str
 
 
-class SessionMessageReceivedEvent(ProtocolModel):
+class SessionMessageReceivedEvent(SequencedEvent):
     type: Literal["session.message_received"] = "session.message_received"
     session_id: str
     content: str
@@ -138,20 +140,20 @@ class SessionMessageReceivedEvent(ProtocolModel):
     ts: str
 
 
-class SessionWaitingForInputEvent(ProtocolModel):
+class SessionWaitingForInputEvent(SequencedEvent):
     type: Literal["session.waiting_for_input"] = "session.waiting_for_input"
     session_id: str
     last_run_id: str
     ts: str
 
 
-class SessionResumedEvent(ProtocolModel):
+class SessionResumedEvent(SequencedEvent):
     type: Literal["session.resumed"] = "session.resumed"
     session_id: str
     ts: str
 
 
-class SessionClosedEvent(ProtocolModel):
+class SessionClosedEvent(SequencedEvent):
     type: Literal["session.closed"] = "session.closed"
     session_id: str
     ts: str
@@ -219,6 +221,14 @@ class SkillInvokedEvent(SequencedEvent):
     ts: str
 
 
+class RunInterruptedEvent(SequencedEvent):
+    type: Literal["run.interrupted"] = "run.interrupted"
+    run_id: str
+    reason: str
+    steps: int
+    ts: str
+
+
 # 根据 type 字段决定事件类型的判别联合
 Event = Annotated[
     CoreStartedEvent
@@ -245,6 +255,8 @@ Event = Annotated[
     | PermissionDeniedEvent
     | SubagentStartedEvent
     | SubagentFinishedEvent
-    | SkillInvokedEvent,
+    | SkillInvokedEvent
+    | RunInterruptedEvent,
+    # Run interruptions retain their checkpoint and are not terminal failures.
     Discriminator("type"),
 ]

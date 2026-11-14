@@ -17,6 +17,8 @@ import pytest
 def isolated_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("KAMA_POLICY_FILE", str(tmp_path / "policy.toml"))
     monkeypatch.setenv("KAMA_GLOBAL_CONTEXT_FILE", str(tmp_path / "global-context.md"))
+    monkeypatch.setenv("KAMA_SESSIONS_DIR", str(tmp_path / "sessions"))
+    monkeypatch.setenv("KAMA_DATABASE", str(tmp_path / "state.sqlite3"))
 
 
 @pytest.fixture
@@ -29,7 +31,8 @@ def free_port() -> int:
 
 @pytest.fixture
 async def running_daemon(
-    free_port: int, tmp_path: Path,
+    free_port: int,
+    tmp_path: Path,
 ) -> AsyncGenerator[subprocess.Popen[bytes], None]:
     env = os.environ.copy()
     env["KAMA_PORT"] = str(free_port)
@@ -37,6 +40,7 @@ async def running_daemon(
     env["KAMA_LOG_LEVEL"] = "WARNING"
     env["KAMA_TRACE_FILE"] = str(tmp_path / "trace.jsonl")
     env["KAMA_SESSIONS_DIR"] = str(tmp_path / "sessions")
+    env["KAMA_DATABASE"] = str(tmp_path / "state.sqlite3")
     env["KAMA_POLICY_FILE"] = str(tmp_path / "policy.toml")
     # 常规 IPC 测试不使用用户密钥；真实 API 测试单独使用 integration 标记。
     env["ANTHROPIC_API_KEY"] = ""
@@ -51,7 +55,8 @@ async def running_daemon(
                 pytest.fail(f"Daemon exited during startup (code={proc.returncode})")
             try:
                 _reader, writer = await asyncio.wait_for(
-                    asyncio.open_connection("127.0.0.1", free_port), timeout=0.25,
+                    asyncio.open_connection("127.0.0.1", free_port),
+                    timeout=0.25,
                 )
                 writer.close()
                 await writer.wait_closed()

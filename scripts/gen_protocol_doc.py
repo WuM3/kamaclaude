@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Generate WIRE_PROTOCOL.md from pydantic models in kama_claude.core.bus."""
+
 from __future__ import annotations
 
 import argparse
@@ -7,6 +8,8 @@ import json
 import sys
 from pathlib import Path
 
+from kama_claude.core.bus import commands as command_models
+from kama_claude.core.bus import events as event_models
 from kama_claude.core.bus.commands import (
     AgentRunCommand,
     AgentRunResult,
@@ -151,13 +154,15 @@ def generate() -> str:
     event_push_example = {
         "jsonrpc": "2.0",
         "method": "event.push",
-        "params": {"event": {
-            "type": "step.started",
-            "run_id": run_id,
-            "step": 1,
-            "seq": 2,
-            "ts": ts,
-        }},
+        "params": {
+            "event": {
+                "type": "step.started",
+                "run_id": run_id,
+                "step": 1,
+                "seq": 2,
+                "ts": ts,
+            }
+        },
     }
 
     sections = [
@@ -167,9 +172,14 @@ def generate() -> str:
         "- TCP loopback `127.0.0.1:7437` (override via `KAMA_HOST` / `KAMA_PORT`)\n",
         "- Each message is one `\\n`-terminated JSON line (NDJSON)\n",
         "- Commands use JSON-RPC 2.0; agent runs execute in the daemon process\n",
-        "- Events use JSON-RPC `event.push` notifications and are persisted to events.jsonl\n",
+        "- Events use JSON-RPC `event.push`; SQLite is authoritative and events.jsonl is an observational export\n",
         "- Models use strict validation and reject unknown fields\n\n",
         "- Each run event has an increasing `seq`; `after_seq` resumes replay without duplicates\n\n",
+        "- Session subscriptions use `scope=session:<id>` and `after_event_id`; event_id is a durable global cursor. Session lifecycle events have their own sequence.\n",
+        "- Switching subscriptions uses event.unsubscribe, a session.get_history snapshot, then event.subscribe after the snapshot cursor.\n",
+        "- session.send_message request_id is stable across retries; reusing it with different content is rejected.\n",
+        "- session.get_history is display history; interrupted execution resumes from a Run checkpoint, including partial tool batches.\n",
+        "- Exiting a client disconnects it. session.close explicitly closes a Session; session.open reopens chat history without reviving terminal Runs.\n\n",
         "## Commands\n\n",
         "All commands are sent as JSON-RPC 2.0 requests. The top-level `method` field is used for routing.\n\n",
         _model_section("PingCommand", PingCommand, ping_req_example),
@@ -188,9 +198,13 @@ def generate() -> str:
         "\n",
         _model_section("SessionCreateResult", SessionCreateResult, session_create_resp_example),
         "\n",
-        _model_section("SessionSendMessageCommand", SessionSendMessageCommand, session_send_req_example),
+        _model_section(
+            "SessionSendMessageCommand", SessionSendMessageCommand, session_send_req_example
+        ),
         "\n",
-        _model_section("SessionSendMessageResult", SessionSendMessageResult, session_send_resp_example),
+        _model_section(
+            "SessionSendMessageResult", SessionSendMessageResult, session_send_resp_example
+        ),
         "\n",
         _model_section("SessionGetHistoryCommand", SessionGetHistoryCommand),
         "\n",
@@ -203,6 +217,35 @@ def generate() -> str:
         _model_section("SessionCompactCommand", SessionCompactCommand),
         "\n",
         _model_section("SessionCompactResult", SessionCompactResult),
+        "\n## S8 Session and Recovery Commands\n\n",
+        "Methods: session.list, session.open, event.unsubscribe, run.list, run.resume.\n\n",
+        "run.resume retains the original Run ID and step budget. Unknown effects pause; Replay requires an exact tool_use_id, is audited once, and still passes ordinary validation/permission checks.\n\n",
+        *[
+            _model_section(name, getattr(command_models, name))
+            for name in (
+                "SessionListCommand",
+                "SessionListResult",
+                "SessionOpenCommand",
+                "SessionOpenResult",
+                "EventUnsubscribeCommand",
+                "EventUnsubscribeResult",
+                "RunListCommand",
+                "RunListResult",
+                "RunResumeCommand",
+                "RunResumeResult",
+                "PermissionRespondCommand",
+                "PermissionRespondResult",
+            )
+        ],
+        _model_section("RunInterruptedEvent", event_models.RunInterruptedEvent),
+        *[
+            _model_section(name, getattr(event_models, name))
+            for name in (
+                "PermissionRequestedEvent",
+                "PermissionGrantedEvent",
+                "PermissionDeniedEvent",
+            )
+        ],
         "\n## Server Push\n\n",
         "Events pushed from daemon to subscribed clients over the same TCP connection.\n\n",
         _model_section("EventPushEnvelope", EventPushEnvelope, event_push_example),
@@ -211,65 +254,165 @@ def generate() -> str:
         _model_section("CoreStartedEvent", CoreStartedEvent),
         "\n## Run Events\n\n",
         "Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscribed clients.\n\n",
-        _model_section("RunStartedEvent", RunStartedEvent,
-            {"type": "run.started", "run_id": run_id, "goal": "总结 README.md", "ts": ts}),
+        _model_section(
+            "RunStartedEvent",
+            RunStartedEvent,
+            {"type": "run.started", "run_id": run_id, "goal": "总结 README.md", "ts": ts},
+        ),
         "\n",
-        _model_section("RunFinishedEvent", RunFinishedEvent, {
-            "type": "run.finished", "run_id": run_id,
-            "status": "success", "reason": None, "steps": 2, "ts": ts}),
+        _model_section(
+            "RunFinishedEvent",
+            RunFinishedEvent,
+            {
+                "type": "run.finished",
+                "run_id": run_id,
+                "status": "success",
+                "reason": None,
+                "steps": 2,
+                "ts": ts,
+            },
+        ),
         "\n",
-        _model_section("StepStartedEvent", StepStartedEvent,
-            {"type": "step.started", "run_id": run_id, "step": 1, "ts": ts}),
+        _model_section(
+            "StepStartedEvent",
+            StepStartedEvent,
+            {"type": "step.started", "run_id": run_id, "step": 1, "ts": ts},
+        ),
         "\n",
-        _model_section("StepFinishedEvent", StepFinishedEvent,
-            {"type": "step.finished", "run_id": run_id, "step": 1, "ts": ts}),
+        _model_section(
+            "StepFinishedEvent",
+            StepFinishedEvent,
+            {"type": "step.finished", "run_id": run_id, "step": 1, "ts": ts},
+        ),
         "\n",
-        _model_section("ToolCallStartedEvent", ToolCallStartedEvent,
-            {"type": "tool.call_started", "run_id": run_id, "tool_use_id": "toolu_01",
-             "tool_name": "read_file", "params": {"path": "README.md"}, "ts": ts}),
+        _model_section(
+            "ToolCallStartedEvent",
+            ToolCallStartedEvent,
+            {
+                "type": "tool.call_started",
+                "run_id": run_id,
+                "tool_use_id": "toolu_01",
+                "tool_name": "read_file",
+                "params": {"path": "README.md"},
+                "ts": ts,
+            },
+        ),
         "\n",
-        _model_section("ToolCallFinishedEvent", ToolCallFinishedEvent,
-            {"type": "tool.call_finished", "run_id": run_id, "tool_use_id": "toolu_01",
-             "tool_name": "read_file", "elapsed_ms": 3, "ts": ts}),
+        _model_section(
+            "ToolCallFinishedEvent",
+            ToolCallFinishedEvent,
+            {
+                "type": "tool.call_finished",
+                "run_id": run_id,
+                "tool_use_id": "toolu_01",
+                "tool_name": "read_file",
+                "elapsed_ms": 3,
+                "ts": ts,
+            },
+        ),
         "\n",
-        _model_section("ToolCallFailedEvent", ToolCallFailedEvent,
-            {"type": "tool.call_failed", "run_id": run_id, "tool_use_id": "toolu_02",
-             "tool_name": "read_file", "error_class": "runtime_error",
-             "error_message": "file not found", "elapsed_ms": 1, "attempt": 1, "ts": ts}),
+        _model_section(
+            "ToolCallFailedEvent",
+            ToolCallFailedEvent,
+            {
+                "type": "tool.call_failed",
+                "run_id": run_id,
+                "tool_use_id": "toolu_02",
+                "tool_name": "read_file",
+                "error_class": "runtime_error",
+                "error_message": "file not found",
+                "elapsed_ms": 1,
+                "attempt": 1,
+                "ts": ts,
+            },
+        ),
         "\n",
-        _model_section("LlmModelSelectedEvent", LlmModelSelectedEvent,
-            {"type": "llm.model_selected", "run_id": run_id,
-             "model": "claude-sonnet-4-6", "strategy": "static", "ts": ts}),
+        _model_section(
+            "LlmModelSelectedEvent",
+            LlmModelSelectedEvent,
+            {
+                "type": "llm.model_selected",
+                "run_id": run_id,
+                "model": "claude-sonnet-4-6",
+                "strategy": "static",
+                "ts": ts,
+            },
+        ),
         "\n",
-        _model_section("LlmTokenEvent", LlmTokenEvent,
-            {"type": "llm.token", "run_id": run_id, "token": "The ", "ts": ts}),
+        _model_section(
+            "LlmTokenEvent",
+            LlmTokenEvent,
+            {"type": "llm.token", "run_id": run_id, "token": "The ", "ts": ts},
+        ),
         "\n",
         _model_section("LlmStreamResetEvent", LlmStreamResetEvent),
         "\n",
-        _model_section("LlmUsageEvent", LlmUsageEvent,
-            {"type": "llm.usage", "run_id": run_id, "input_tokens": 512, "output_tokens": 48,
-             "cache_read_input_tokens": 490, "cache_creation_input_tokens": 0, "ts": ts}),
+        _model_section(
+            "LlmUsageEvent",
+            LlmUsageEvent,
+            {
+                "type": "llm.usage",
+                "run_id": run_id,
+                "input_tokens": 512,
+                "output_tokens": 48,
+                "cache_read_input_tokens": 490,
+                "cache_creation_input_tokens": 0,
+                "ts": ts,
+            },
+        ),
         "\n",
-        _model_section("LogLineEvent", LogLineEvent,
-            {"type": "log.line", "run_id": run_id, "level": "INFO",
-             "source": "kama_claude.core.loop", "message": "step 1 started", "ts": ts}),
+        _model_section(
+            "LogLineEvent",
+            LogLineEvent,
+            {
+                "type": "log.line",
+                "run_id": run_id,
+                "level": "INFO",
+                "source": "kama_claude.core.loop",
+                "message": "step 1 started",
+                "ts": ts,
+            },
+        ),
         "\n## Session Events\n\n",
-        _model_section("SessionCreatedEvent", SessionCreatedEvent,
-            {"type": "session.created", "session_id": session_id, "mode": "chat", "ts": ts}),
+        _model_section(
+            "SessionCreatedEvent",
+            SessionCreatedEvent,
+            {"type": "session.created", "session_id": session_id, "mode": "chat", "ts": ts},
+        ),
         "\n",
-        _model_section("SessionMessageReceivedEvent", SessionMessageReceivedEvent,
-            {"type": "session.message_received", "session_id": session_id,
-             "content": "总结 README.md", "ts": ts}),
+        _model_section(
+            "SessionMessageReceivedEvent",
+            SessionMessageReceivedEvent,
+            {
+                "type": "session.message_received",
+                "session_id": session_id,
+                "content": "总结 README.md",
+                "ts": ts,
+            },
+        ),
         "\n",
-        _model_section("SessionWaitingForInputEvent", SessionWaitingForInputEvent,
-            {"type": "session.waiting_for_input", "session_id": session_id,
-             "last_run_id": run_id, "ts": ts}),
+        _model_section(
+            "SessionWaitingForInputEvent",
+            SessionWaitingForInputEvent,
+            {
+                "type": "session.waiting_for_input",
+                "session_id": session_id,
+                "last_run_id": run_id,
+                "ts": ts,
+            },
+        ),
         "\n",
-        _model_section("SessionResumedEvent", SessionResumedEvent,
-            {"type": "session.resumed", "session_id": session_id, "ts": ts}),
+        _model_section(
+            "SessionResumedEvent",
+            SessionResumedEvent,
+            {"type": "session.resumed", "session_id": session_id, "ts": ts},
+        ),
         "\n",
-        _model_section("SessionClosedEvent", SessionClosedEvent,
-            {"type": "session.closed", "session_id": session_id, "ts": ts}),
+        _model_section(
+            "SessionClosedEvent",
+            SessionClosedEvent,
+            {"type": "session.closed", "session_id": session_id, "ts": ts},
+        ),
         "\n",
         _model_section("ContextCompactedEvent", ContextCompactedEvent),
         "\n## Skills and Subagents\n\n",
@@ -287,6 +430,12 @@ def generate() -> str:
         "| -32602 | Invalid Params | Parameter validation failed |\n",
         "| -32603 | Internal Error | Handler raised an unhandled exception |\n",
         "| -32000 | Run Already Active | Another run is already in progress |\n",
+        "| -32010 | Session Not Found | Unknown Session ID |\n",
+        "| -32011 | Session Closed | Open the Session first |\n",
+        "| -32012 | Session Busy | Another foreground Run/compact/recovery owns the Session |\n",
+        "| -32013 | Recovery Required | Resume/abandon the interrupted Run or resolve unknown effects |\n",
+        "| -32014 | Run Not Found | Unknown Run ID |\n",
+        "| -32030 | Storage Unavailable | Durable state could not be read/committed; execution stopped |\n",
     ]
     return "".join(sections)
 

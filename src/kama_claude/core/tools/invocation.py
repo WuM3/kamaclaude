@@ -17,6 +17,8 @@ from kama_claude.core.bus.events import (
 )
 from kama_claude.core.events.bus import EventBus
 from kama_claude.core.llm.types import ToolCallBlock
+from kama_claude.core.persistence.database import RecoveryRequired, StorageError
+from kama_claude.core.runtime import invocation_id
 from kama_claude.core.tools.base import ToolResult
 from kama_claude.core.tools.errors import RateLimitedError
 from kama_claude.core.tools.registry import ToolCallConflictError, ToolRegistry
@@ -75,16 +77,51 @@ async def invoke_tool(
     permission_namespace: str = "",
 ) -> ToolResult:
     try:
+        if registry.journal is not None:
+            # Loop 传入的模型工具请求先与 SQLite 核对身份；有确认结果就直接交回 Loop。
+            # 这层处理跨重启复用，下面 invoke_once 处理同一进程中的 Task/结果复用。
+            tool = registry.get(tool_call.name)
+            try:
+                previous = await registry.journal.previous(
+                    tool_call,
+                    safe=bool(tool and tool.recovery_safe),
+                )
+            except ValueError as exc:
+                raise ToolCallConflictError(str(exc)) from exc
+            if previous is not None:
+                return previous
+        event_bus = _ResultEventBuffer(bus, registry, tool_call.id) if registry.journal else bus
         return await registry.invoke_once(
-            run_id, tool_call,
+            run_id,
+            tool_call,
             lambda: _invoke_tool(
-                registry, tool_call, bus, run_id, timeout,
-                permission_manager=permission_manager, session_id=session_id,
+                registry,
+                tool_call,
+                event_bus,
+                run_id,
+                timeout,
+                permission_manager=permission_manager,
+                session_id=session_id,
                 permission_namespace=permission_namespace,
             ),
         )
     except ToolCallConflictError as exc:
         return await _fail(bus, run_id, tool_call, "schema_error", str(exc), 0)
+
+
+class _ResultEventBuffer(EventBus):
+    def __init__(self, bus: EventBus, registry: ToolRegistry, tool_id: str) -> None:
+        self.bus, self.registry, self.tool_id = bus, registry, tool_id
+
+    async def publish(self, event: Any) -> None:
+        # 开始、审批和重试事件可直接通知；最终结果先留在 Registry，
+        # 由 Loop 连同 ToolResult 和恢复点提交，避免界面先显示“完成”而数据库没记住。
+        if isinstance(event, ToolCallFinishedEvent) or (
+            isinstance(event, ToolCallFailedEvent) and not event.will_retry
+        ):
+            self.registry.result_events.setdefault(self.tool_id, []).append(event)
+        else:
+            await self.bus.publish(event)
 
 
 # 同一逻辑调用只进入一次；内部的重试仍使用原来的调用 ID 和已经批准的参数。
@@ -120,8 +157,12 @@ async def _invoke_tool(
     tool = registry.get(tool_call.name)
     if tool is None:
         return await _fail(
-            bus, run_id, tool_call,
-            "runtime_error", f"unknown tool: {tool_call.name}", elapsed(),
+            bus,
+            run_id,
+            tool_call,
+            "runtime_error",
+            f"unknown tool: {tool_call.name}",
+            elapsed(),
         )
 
     # 显式传入的 timeout 优先；否则采用工具声明或普通工具的 120 秒。
@@ -136,8 +177,12 @@ async def _invoke_tool(
     missing = [p for p in required if p not in tool_call.input]
     if missing:
         return await _fail(
-            bus, run_id, tool_call,
-            "schema_error", f"missing required parameters: {', '.join(missing)}", elapsed(),
+            bus,
+            run_id,
+            tool_call,
+            "schema_error",
+            f"missing required parameters: {', '.join(missing)}",
+            elapsed(),
         )
 
     params = dict(tool_call.input)
@@ -149,8 +194,12 @@ async def _invoke_tool(
             params = tool.params_model.model_validate(params).model_dump()
         except ValidationError as exc:
             return await _fail(
-                bus, run_id, tool_call,
-                "schema_error", str(exc), elapsed(),
+                bus,
+                run_id,
+                tool_call,
+                "schema_error",
+                str(exc),
+                elapsed(),
             )
 
     if permission_manager is not None:
@@ -158,6 +207,7 @@ async def _invoke_tool(
         approval_id = (
             f"{permission_namespace}/{tool_call.id}" if permission_namespace else tool_call.id
         )
+
         # 将审批请求发布到总线，交给真实 IPC、界面和事件记录器
         async def _emit_permission(raw: dict[str, Any]) -> None:
             await bus.publish(PermissionRequestedEvent(**raw, run_id=run_id))
@@ -195,17 +245,26 @@ async def _invoke_tool(
                 )
             if decision == "timeout":
                 return await _fail(
-                    bus, run_id, tool_call,
-                    "timeout", "Permission approval timed out; the tool was not executed.",
+                    bus,
+                    run_id,
+                    tool_call,
+                    "timeout",
+                    "Permission approval timed out; the tool was not executed.",
                     elapsed(),
                 )
             return await _fail(
-                bus, run_id, tool_call,
+                bus,
+                run_id,
+                tool_call,
                 "permission_denied",
                 "Permission denied by user. You may not execute this command. "
                 "Try an alternative approach or ask the user what to do.",
                 elapsed(),
             )
+
+    if registry.journal is not None:
+        # 必须先确认 executing 落库，再进入真实工具；崩溃后据此判断是否可能已有副作用。
+        await registry.journal.executing(tool_call)
 
     for attempt in range(1, _MAX_RETRIES + 2):
         error_class: str | None = None
@@ -214,22 +273,40 @@ async def _invoke_tool(
         try:
             # 到这里才实际执行已批准的工具；等待的是该工具 invoke 的返回值，并限制执行时间。
             # 本例实际进入 SpawnAgentTool.invoke；前台返回子任务结果，后台返回启动信息和编号。
-            result = await asyncio.wait_for(
-                tool.invoke(dict(params)), timeout=execution_timeout
-            )
+            # shell 对应 ShellTool，沿用 BashTool.invoke，再转到 ShellTool._start_process。
+            token = invocation_id.set(tool_call.id)
+            try:
+                result = await asyncio.wait_for(
+                    tool.invoke(dict(params)), timeout=execution_timeout
+                )
+            finally:
+                invocation_id.reset(token)
+        except (StorageError, RecoveryRequired):
+            raise
         except RateLimitedError as exc:
             error_class = "rate_limited"
             error_message = str(exc)
         except TimeoutError:
             return await _fail(
-                bus, run_id, tool_call,
-                "timeout", f"tool timed out after {execution_timeout}s", elapsed(),
+                bus,
+                run_id,
+                tool_call,
+                "timeout",
+                f"tool timed out after {execution_timeout}s",
+                elapsed(),
                 attempt=attempt,
             )
         except Exception as exc:
             error_class = "runtime_error"
             error_message = str(exc)
         else:
+            if result.outcome_unknown and registry.journal is not None:
+                # 如 MCP 请求已发出但连接断开，不能把“没收到结果”当作“没执行”。
+                # 交给 Runner 暂停 Run，等待 Pause / Abandon / Replay 决策。
+                await registry.journal.unknown(tool_call)
+                raise RecoveryRequired(
+                    f"unknown result: {tool_call.name} ({tool_call.id}); transport lost"
+                )
             if result.is_error:
                 error_class = result.error_type or "runtime_error"
                 error_message = result.content
@@ -268,8 +345,12 @@ async def _invoke_tool(
             continue
 
         return await _fail(
-            bus, run_id, tool_call,
-            error_class, error_message, ms,
+            bus,
+            run_id,
+            tool_call,
+            error_class,
+            error_message,
+            ms,
             attempt=attempt,
         )
 

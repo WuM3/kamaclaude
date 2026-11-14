@@ -25,7 +25,9 @@ from kama_claude.tui.app import ChatTextArea, KamaTuiApp
 @pytest.fixture
 # 启动完整 Core，只把配置、数据路径和系统信号改为测试范围
 async def session_core(
-    free_port: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    free_port: int,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> AsyncGenerator[tuple[CoreApp, int], None]:
     ready = asyncio.Event()
 
@@ -43,7 +45,8 @@ async def session_core(
     monkeypatch.setattr(daemon, "get_config", lambda: config)
     monkeypatch.setattr(daemon, "setup_logging", lambda config: None)
     monkeypatch.setattr(
-        asyncio.get_running_loop(), "add_signal_handler",
+        asyncio.get_running_loop(),
+        "add_signal_handler",
         MagicMock(side_effect=NotImplementedError),
     )
     core = CoreApp()
@@ -72,7 +75,8 @@ async def connected(port: int) -> AsyncGenerator[SocketClient, None]:
 # 功能：两轮会话通过真实 IPC 共享 thread 与 notes，并将每轮事件写入独立目录
 # 设计：只替换外部模型，第一轮实际调用 note_save，第二轮检查完整历史和注入的 system prompt
 async def test_chat_history_notes_and_session_run_files(
-    session_core: tuple[CoreApp, int], monkeypatch: pytest.MonkeyPatch,
+    session_core: tuple[CoreApp, int],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     core, port = session_core
     seen: list[tuple[list[dict[str, Any]], str | None]] = []
@@ -80,16 +84,27 @@ async def test_chat_history_notes_and_session_run_files(
     class NotesProvider:
         # 第一轮保存笔记并回答，第二轮根据真实历史继续回答
         async def chat(
-            self, messages: list[dict[str, object]], tool_schemas: list[dict[str, object]],
-            bus: EventBus, run_id: str, *, step: int = 0, system: str | None = None,
+            self,
+            messages: list[dict[str, object]],
+            tool_schemas: list[dict[str, object]],
+            bus: EventBus,
+            run_id: str,
+            *,
+            step: int = 0,
+            system: str | None = None,
         ) -> LlmResponse:
             seen.append((copy.deepcopy(messages), system))
             assert any(tool["name"] == "note_save" for tool in tool_schemas)
             if len(seen) == 1:
-                return LlmResponse(stop_reason="tool_use", tool_calls=[
-                    ToolCallBlock("note-1", "note_save", {"content": "本项目使用 Python 3.12"}),
-                ])
-            return LlmResponse(stop_reason="end_turn", text="已保存" if len(seen) == 2 else "继续说明")
+                return LlmResponse(
+                    stop_reason="tool_use",
+                    tool_calls=[
+                        ToolCallBlock("note-1", "note_save", {"content": "本项目使用 Python 3.12"}),
+                    ],
+                )
+            return LlmResponse(
+                stop_reason="end_turn", text="已保存" if len(seen) == 2 else "继续说明"
+            )
 
     monkeypatch.setattr(runner, "AnthropicProvider", lambda model: NotesProvider())
     async with connected(port) as client:
@@ -97,9 +112,13 @@ async def test_chat_history_notes_and_session_run_files(
         sid = created["session_id"]
         results = []
         for message in ("记住项目版本", "请继续说明"):
-            result = await asyncio.wait_for(client.send_command(
-                "session.send_message", {"session_id": sid, "content": message},
-            ), 5)
+            result = await asyncio.wait_for(
+                client.send_command(
+                    "session.send_message",
+                    {"session_id": sid, "content": message},
+                ),
+                5,
+            )
             results.append(result["run_id"])
         history = await client.send_command("session.get_history", {"session_id": sid})
         assert history["status"] == "waiting_for_input"
@@ -120,7 +139,8 @@ async def test_chat_history_notes_and_session_run_files(
 # 功能：多行聊天输入不会阻塞 TUI，运行中 Ctrl+Q 退出后 Core 仍完成本轮会话
 # 设计：让真实 Runner 等待可控模型结果，通过 Textual 按键提交并退出，随后放行模型验证独立生命周期
 async def test_tui_chat_submission_and_quit_keep_core_run_alive(
-    session_core: tuple[CoreApp, int], monkeypatch: pytest.MonkeyPatch,
+    session_core: tuple[CoreApp, int],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     core, port = session_core
     entered, release = asyncio.Event(), asyncio.Event()
@@ -128,8 +148,14 @@ async def test_tui_chat_submission_and_quit_keep_core_run_alive(
     class WaitingProvider:
         # 确认多行内容已到模型边界，再等待测试退出界面
         async def chat(
-            self, messages: list[dict[str, object]], tool_schemas: list[dict[str, object]],
-            bus: EventBus, run_id: str, *, step: int = 0, system: str | None = None,
+            self,
+            messages: list[dict[str, object]],
+            tool_schemas: list[dict[str, object]],
+            bus: EventBus,
+            run_id: str,
+            *,
+            step: int = 0,
+            system: str | None = None,
         ) -> LlmResponse:
             assert messages[-1]["content"] == "第一行\n第二行"
             entered.set()
@@ -140,10 +166,7 @@ async def test_tui_chat_submission_and_quit_keep_core_run_alive(
     app = KamaTuiApp("127.0.0.1", port)
     try:
         async with app.run_test(size=(100, 35)) as pilot:
-            for _ in range(100):
-                await pilot.pause(0.01)
-                if app._client is not None:
-                    break
+            await asyncio.wait_for(app._connected.wait(), 10)
             assert app._client is not None and app._session_id is not None
             sid = app._session_id
             prompt = app.query_one("#prompt", ChatTextArea)
@@ -173,15 +196,22 @@ async def test_tui_chat_submission_and_quit_keep_core_run_alive(
 
 # 通过两个真实连接并发请求，确认繁忙消息不排队、不写入历史，也不产生第二个 Run。
 async def test_session_busy_is_structured_over_ipc(
-    session_core: tuple[CoreApp, int], monkeypatch: pytest.MonkeyPatch,
+    session_core: tuple[CoreApp, int],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     core, port = session_core
     entered, release = asyncio.Event(), asyncio.Event()
 
     class WaitingProvider:
         async def chat(
-            self, messages: list[dict[str, object]], tool_schemas: list[dict[str, object]],
-            bus: EventBus, run_id: str, *, step: int = 0, system: str | None = None,
+            self,
+            messages: list[dict[str, object]],
+            tool_schemas: list[dict[str, object]],
+            bus: EventBus,
+            run_id: str,
+            *,
+            step: int = 0,
+            system: str | None = None,
         ) -> LlmResponse:
             entered.set()
             await release.wait()
@@ -191,9 +221,12 @@ async def test_session_busy_is_structured_over_ipc(
     async with connected(port) as first, connected(port) as second:
         created = await first.send_command("session.create", {"mode": "chat"})
         sid = created["session_id"]
-        task = asyncio.create_task(first.send_command(
-            "session.send_message", {"session_id": sid, "content": "第一轮"},
-        ))
+        task = asyncio.create_task(
+            first.send_command(
+                "session.send_message",
+                {"session_id": sid, "content": "第一轮"},
+            )
+        )
         try:
             await asyncio.wait_for(entered.wait(), 2)
             history = await second.send_command("session.get_history", {"session_id": sid})
@@ -214,7 +247,8 @@ async def test_session_busy_is_structured_over_ipc(
 
 
 async def test_agent_run_creates_and_closes_one_shot_session(
-    session_core: tuple[CoreApp, int], monkeypatch: pytest.MonkeyPatch,
+    session_core: tuple[CoreApp, int],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     core, port = session_core
     closed = asyncio.Event()
@@ -225,11 +259,17 @@ async def test_agent_run_creates_and_closes_one_shot_session(
 
     class OneShotProvider:
         async def chat(
-            self, messages: list[dict[str, object]], tool_schemas: list[dict[str, object]],
-            bus: EventBus, run_id: str, *, step: int = 0, system: str | None = None,
+            self,
+            messages: list[dict[str, object]],
+            tool_schemas: list[dict[str, object]],
+            bus: EventBus,
+            run_id: str,
+            *,
+            step: int = 0,
+            system: str | None = None,
         ) -> LlmResponse:
             assert messages == [{"role": "user", "content": "单次目标"}]
-            assert len(tool_schemas) == 10
+            assert len(tool_schemas) == 11
             return LlmResponse(stop_reason="end_turn", text="完成")
 
     core._bus.subscribe(on_event)
@@ -244,22 +284,30 @@ async def test_agent_run_creates_and_closes_one_shot_session(
         assert session.mode == "one_shot" and session.status == "closed"
         assert session.run_ids == [result["run_id"]]
         assert manager._store.read_messages(session.id)[-1] == {
-            "role": "assistant", "content": [{"type": "text", "text": "完成"}],
+            "role": "assistant",
+            "content": [{"type": "text", "text": "完成"}],
         }
         assert core._events_path(result["run_id"]).exists()
 
 
 # 会话在断线期间完成时，waiting 事件无法回放；界面必须查询当前状态再开放输入。
 async def test_tui_reconnect_syncs_session_finished_while_offline(
-    session_core: tuple[CoreApp, int], monkeypatch: pytest.MonkeyPatch,
+    session_core: tuple[CoreApp, int],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     core, port = session_core
     entered, release = asyncio.Event(), asyncio.Event()
 
     class WaitingProvider:
         async def chat(
-            self, messages: list[dict[str, object]], tool_schemas: list[dict[str, object]],
-            bus: EventBus, run_id: str, *, step: int = 0, system: str | None = None,
+            self,
+            messages: list[dict[str, object]],
+            tool_schemas: list[dict[str, object]],
+            bus: EventBus,
+            run_id: str,
+            *,
+            step: int = 0,
+            system: str | None = None,
         ) -> LlmResponse:
             entered.set()
             await release.wait()

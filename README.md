@@ -1,346 +1,151 @@
-# KamaClaude S7 · Skills · Subagents · MCP
+# KamaClaude · S8 开发说明
 
-> 从一个 Agent 包办所有任务，走向可复用的工作流、明确的角色分工和可扩展的外部工具。
+实现核对日期：2026-11-12；文档整理日期：2026-11-14。当前分支：`stage/s8`，从 `study` 的 `38156ce` 创建。
 
-核对日期：2026-11-08。以下以当前 `stage/s7` 的源码及工作区改动为准；后台查询等待、子任务独立时限、文件分页和步数用尽后的总结已按本次运行排查补齐。
+**S8 功能已接入当前分支。** 在 S0～S7 基线上补齐了多会话、SQLite、执行恢复和 Windows 进程管理。完整流程和操作命令见 [S8 学习指南](docs/S8-学习指南.md)，调用关系和多轮追问见 [S8 问答回顾](docs/S8-问答回顾.md)。文档整理没有发起真实模型请求。
 
-[![Stage](https://img.shields.io/badge/Stage-S7-2563eb)](#)
-![Python](https://img.shields.io/badge/Python-3.12-3776ab)
-![Asyncio](https://img.shields.io/badge/Async-asyncio-16803c)
-![MCP](https://img.shields.io/badge/Tools-MCP-7c3aed)
+## S8 要解决什么
 
----
+S7 可以连续聊天、执行工具、压缩上下文、使用 Skill、派发子 Agent，并连接 MCP 工具。S8 针对以下原有限制补齐代码：
 
-## 架构总览
+- Core 内部能创建多个 Session，但每个 TUI 窗口只持有一个会话，没有新建、列表和切换入口。
+- 历史保存在 JSON/JSONL 文件中，但 Core 重启后没有加载旧会话继续聊天的完整入口。
+- Run 的执行进度、工具去重缓存和后台子任务注册表主要在内存中，不能跨 Core 重启继续执行。
+- 当前 Bash 工具依赖 Git Bash；正常取消时有进程树清理，但没有基于 Windows Job Object 的强杀清理机制。
 
-```mermaid
-flowchart TD
-    U["👤 用户"] --> S["SessionManager"]
-    S --> SL["SkillLoader<br/>解析 .kama/skills/*.md"]
-    SL -->|"/review"| SR["直接 AgentRunner"]
-    SL -->|"/orchestrate"| SO["协调者 AgentRunner"]
-    SO --> SPAWN["spawn_agent 工具"]
-    SPAWN --> PL["planner 子 Agent"]
-    SPAWN --> EX["executor 子 Agent"]
-    SPAWN --> RV["reviewer 子 Agent"]
-    PL --> BC["子 EventBus → 父 EventBus 桥接"]
-    EX --> BC
-    RV --> BC
-    BC --> TUI["🖥️ TUI 实时进度"]
-    
-    subgraph MCP["MCP 工具层"]
-        MM["McpServerManager<br/>启动 & tools/list"]
-        MC["McpClient<br/>JSON-RPC"]
-        MT["McpTool<br/>→ BaseTool 适配"]
-        MM --> MC --> MT
-    end
-    
-    SR --> MT
-    SO --> MT
-    
-    classDef user fill:#fef3c7,stroke:#d97706,color:#78350f;
-    classDef core fill:#eff6ff,stroke:#2563eb,color:#172554;
-    classDef sub fill:#f0fdf4,stroke:#16a34a,color:#14532d;
-    classDef mcp fill:#faf5ff,stroke:#9333ea,color:#4c1d95;
-    class U user;
-    class S,SL,SR,SO,SPAWN core;
-    class PL,EX,RV,BC,TUI sub;
-    class MM,MC,MT mcp;
-```
+S8 在这些基础上补齐以下能力：
 
-MCP 箭头表示“发现后仍需白名单允许”的候选路径；内建 `/review`、`/orchestrate` 默认均不开放 MCP 工具。
+| 目标 | 交付后的使用体验 | 当前状态 |
+| --- | --- | --- |
+| 多会话管理 | 同一 TUI 新建、列出、切换会话；CLI 指定旧会话聊天 | 已实现 |
+| SQLite 持久化 | 会话、消息、Run、工具调用及恢复点可靠保存 | 已实现 |
+| 会话跨重启使用 | Core 重启后重新打开会话，查看历史并继续聊天 | 已实现 |
+| 中断 Run 恢复 | 继续原 Run 的确认步骤，复用已提交工具结果 | 已实现 |
+| 未知副作用处理 | 对结果未知的操作提供 Pause / Abandon / Replay | 已实现 |
+| Windows 进程管理 | 原生 shell、独立 Worker、Job Object 管理命令进程树 | 已实现 |
+| 故障验收 | 覆盖中途退出、并发恢复、存储失败和进程树清理 | 保留独立进程故障测试，生成报告放在 `.artifacts/s8` |
 
-## 三大能力
+“重新打开会话继续聊天”会创建新一轮 Run；“恢复中断任务”则继续原 Run，保留其步骤、工具结果和父子任务关系。这是两种不同操作。
 
-| 能力 | 组成 | 解决的问题 |
-|------|------|-----------|
-| **Skill** | Markdown frontmatter + 提示词模板 + 工具白名单 | 把审查、编排等常用流程封装成斜杠命令 |
-| **Subagent** | 独立 ExecutionContext + 角色配置 + AgentLoop | 把明确的子任务交给专门角色 |
-| **MCP** | 协议客户端 + BaseTool 适配器 | 使用外部服务器提供的工具 |
+## 当前程序怎样运行
 
-用白话说：Skill 是“保存好的任务说明和工具清单”；子 Agent 是“另开一份消息记录去完成子任务”；MCP 适配器把“别的程序提供的工具”接进现有调用流程。子 Agent 仍在同一个 Core 进程里运行。
+以下命令对应当前 S8 源码。详细操作见 [S8 学习指南的实际运行部分](docs/S8-学习指南.md#run)。
 
-## Skill 文件结构
+项目声明支持 Python 3.11 及以上。下面使用项目已有的 `.venv`，每个新 PowerShell 终端都要分别激活。先在项目 `.env` 中配置有效的 `ANTHROPIC_API_KEY`；需要选择模型时使用 `KAMA_LLM_DEFAULT_MODEL`。不要把密钥提交到 Git。
 
-```markdown
----
-name: orchestrate
-description: 使用规划、执行、审查流程完成复杂任务
-allowed_tools:
-  - spawn_agent
-  - agent_result
-  - task_create
-  - task_update
-  - task_list
----
-你是多 Agent 协调者，请完成以下目标：
-
-$ARGUMENTS
-
-请先派生 planner，再派生 executor，最后派生 reviewer。
-```
-
-### Skill 查找顺序
-
-```
-项目本地 .kama/skills/     ← 最高优先级
-    ↓ 未找到
-用户全局 ~/.kama/skills/
-    ↓ 未找到
-内建 core/skills/builtin/  ← 兜底
-```
-
-支持 `<name>.md` 或 `<name>/SKILL.md` 两种命名。
-
-内建命令有 `/review`（审查代码）、`/orchestrate`（安排角色分工）、`/init`（生成项目上下文文件）、`/summarize`（提炼会话要点并保存 notes）。`/summarize` 不等同于 S6 的 `/compact`，不会仅因调用这个 Skill 就替换会话历史。TUI 输入 `/` 可以查看命令补全。
-
-参数会替换正文中的 `$ARGUMENTS`，展开后的正文参与本轮实际 system prompt；原始斜杠输入仍保存在会话历史中。正文引导模型选择工具，不是代码强制执行的阶段调度器。
-
-## spawn_agent 参数
-
-| 参数 | 作用 |
-|------|------|
-| `description` | 界面上显示的简短任务名称 |
-| `prompt` | 子 Agent 所需的完整目标、背景、约束和交付要求 |
-| `run_in_background` | 是否启动后立即返回，让任务后台运行 |
-| `subagent_type` | 选择角色配置：planner / executor / reviewer |
-
-### 隔离与共享
-
-| 独立拥有 | 仍然共享 |
-|---------|---------|
-| messages、运行状态和结果 | provider 客户端实例 |
-| 工具注册表（按角色重建） | 权限管理器、session ID |
-| 子 run 日志与任务文件 | 当前工作目录和文件系统 |
-
-> **子 Agent 不会自动继承父会话的 notes、项目上下文和历史。** prompt 必须自包含。
-
-## 角色配置：planner · executor · reviewer
-
-```mermaid
-flowchart LR
-    P["协调者<br/>无文件工具"] -->|"1. spawn_agent"| A["planner<br/>read_file ✅<br/>write_file ❌"]
-    A -->|"计划"| P
-    P -->|"2. spawn_agent，带上计划"| B["executor<br/>read_file ✅<br/>write_file ✅"]
-    B -->|"执行结果"| P
-    P -->|"3. spawn_agent，带上目标和结果"| C["reviewer<br/>read_file ✅<br/>write_file ❌"]
-    C -->|"审查结论"| P
-    
-    style A fill:#dbeafe,stroke:#2563eb
-    style B fill:#dcfce7,stroke:#16a34a
-    style C fill:#fee2e2,stroke:#dc2626
-```
-
-三位角色均由父协调者创建；不是 planner 创建 executor、executor 再创建 reviewer。上述顺序由内建 Skill 的提示词要求，是否照做仍取决于模型响应。
-
-| 角色 | 职责 | 内建白名单 |
-|------|------|-----------|
-| planner | 制定计划和成功标准 | `read_file` `list_dir` `task_create` `task_update` |
-| executor | 按计划执行并报告产出 | `bash` `read_file` `write_file` `list_dir` `task_update` `task_list` |
-| reviewer | 检查实际产出和遗漏 | `read_file` `list_dir` `bash` |
-
-> ⚠️ reviewer 虽然提示词要求只读，但它仍拥有 `bash`。shell 命令可以修改文件，"只读角色"不是操作系统级保证。
-
-## 事件桥与 TUI
-
-子 Agent 有独立 EventBus，通过桥接函数转发到父 bus：
-
-```python
-async def _bridge(event):
-    await self._parent_bus.publish(event)
-
-child_bus.subscribe(_bridge)
-```
-
-```mermaid
-sequenceDiagram
-    participant P as 父 Agent
-    participant SA as SpawnAgent
-    participant C as 子 AgentLoop
-    participant B as 父 EventBus
-    participant T as TUI
-    P->>SA: spawn_agent(prompt, role)
-    SA->>B: subagent.started
-    B-->>T: 显示子任务开始（缩进）
-    SA->>C: 运行独立 Context
-    loop 模型调用与工具执行
-        C->>B: child_bus 经 bridge 转发事件
-        B-->>T: token 与工具进度
-    end
-    C-->>SA: Context 保存最终结果
-    SA->>B: subagent.finished
-    B-->>T: 显示子任务结束
-    SA-->>P: 前台模式返回 ToolResult
-```
-
-## 后台任务生命周期
-
-```mermaid
-flowchart TD
-    A["create_task 启动协程"] --> B["登记 run_id → Task + Context"]
-    B --> C["父 Agent 获得 run_id"]
-    B --> D["后台 AgentLoop 持续运行"]
-    D --> E["更新 Context 状态和结果"]
-    C --> F["agent_result 查询"]
-    F --> W["Core 内等待，默认最多 60 秒"]
-    W --> G{"Task 已结束？"}
-    G -- 否 --> H["返回 still running"]
-    G -- 是 --> I["检查 cancelled + exception"]
-    I --> J["检查 Context.status，再读取 result"]
-    E -. 同一对象 .-> J
-```
-
-### 为什么同时保存 Task 和 ExecutionContext
-
-| 对象 | 保存内容 | 查询用途 |
-|------|---------|---------|
-| `asyncio.Task[None]` | 协程执行状态 | 是否 done / cancelled / exception |
-| `ExecutionContext` | Agent 业务状态 | result 文本、status、失败原因 |
-
-`Task.result()` 正常返回 `None`，Agent 的业务结果在 `context.result` 中。
-
-聊天模式的注册表由 Session 持有并传给每个新 Runner，因此同一 Session 的后续消息仍能查询旧后台任务。父 Run 正常结束时任务可继续；取消父 Run、关闭 Session、one-shot 退出或 Core 关闭会取消并等待相关任务。注册表仍只存在于内存中，重启不能恢复运行中的协程。
-
-### 本次运行排查后的四项改进
-
-| 问题 | 当前行为 |
-|------|---------|
-| 反复查询后台任务，消耗父 Agent 步数 | `agent_result` 默认在 Core 内等最多 60 秒；`wait_seconds=0` 才立即查询，单次最多 90 秒。等待到期或取消查询不会取消子任务 |
-| 前台子任务被普通工具的 120 秒切断 | 前台、后台子 Loop 都有独立总时限，默认 600 秒，包含模型、工具、审批和收尾；外层 spawn 调用多留 10 秒写结束记录。普通工具仍默认 120 秒 |
-| 文件后半截被截断，模型误以为读完了 | `read_file(path, offset=0, limit=3500)` 按字符分页，大文件返回 `next_offset` 与 `eof`；每页总输出适配当前截断阈值，短文件仍直接返回正文 |
-| 用尽步数后没有可用报告 | 提前提醒剩余步数；耗尽正常工作步数后，最多再请求一次无工具总结，默认限时 60 秒。保存部分结论，状态仍是 `failed / exceeded_max_steps` |
-
-例如第一页显示 `[read_file offset=0 next_offset=3500 eof=false]`，下一次就用 `offset=3500` 继续。位置按 Python 字符串中的字符计算，例如 `甲` 与 `🙂` 各占一个位置。`eof=false` 表示还没读完。分段读取没有原来的 512 KiB 总读取上限；S6 对其他过长工具结果的截断继续生效。
-
-步数配置仍表示工作轮数：`max_steps=20` 最多执行 20 轮正常模型决策，耗尽后至多再有 1 次总结请求；最后一轮直接正常回答仍算成功。总结只整理已有证据，不执行新工具，也不保证未完成目标因此达成。内建编排提示词同时缩短默认计划，并建议有依赖的阶段前台等待。
-
-可在项目 `.kama/config.toml` 或用户 `~/.kama/config.toml` 配置：
-
-```toml
-[agent]
-max_steps = 20
-finalize_timeout_s = 60
-
-[subagent]
-run_timeout_s = 600
-result_wait_s = 60
-```
-
-环境变量覆盖项分别为 `KAMA_MAX_STEPS`、`KAMA_FINALIZE_TIMEOUT_S`、`KAMA_SUBAGENT_TIMEOUT_S` 和 `KAMA_AGENT_RESULT_WAIT_S`。两个执行时限必须大于 0，默认查询等待可设为 0～90 秒。修改后重启 Core。子任务总时限先耗尽时直接以 `timeout` 结束，不再启动额外总结。
-
-## MCP 四层架构
-
-```mermaid
-flowchart LR
-    A["AgentLoop"] --> B["invoke_tool<br/>权限·超时·事件"]
-    B --> C["McpTool<br/>本地工具适配器"]
-    C --> D["McpClient<br/>JSON-RPC"]
-    D --> E["外部 MCP Server"]
-    M["McpServerManager<br/>启动·发现·生命周期"] -. tools/list .-> C
-    
-    classDef core fill:#eff6ff,stroke:#2563eb;
-    classDef adapt fill:#faf5ff,stroke:#9333ea;
-    classDef remote fill:#f0fdf4,stroke:#16a34a;
-    class A,B core;
-    class C,D,M adapt;
-    class E remote;
-```
-
-### 本地名称 vs 远端名称
-
-```python
-self.name = f"{server_name}__{tool_def.name}"
-# 例如：filesystem__read_file
-
-async def invoke(self, params):
-    content = await self._client.call_tool(
-        self._tool_def.name,  # 远端仍叫 read_file
-        dict(params)
-    )
-```
-
-### 三种传输方式
-
-| 方式 | 适用场景 | 课程版本 |
-|------|---------|---------|
-| **stdio** | 客户端管理本地工具进程 | ✅ 已实现（标准传输） |
-| **自定义裸 TCP** | 两端约定换行 JSON 的专用服务 | ✅ 已实现（非 HTTP） |
-| **Streamable HTTP** | 独立部署的远程 MCP 服务 | ❌ 未实现 |
-
-## 关键组件
-
-| 文件 | 职责 |
-|------|------|
-| `core/session/manager.py` | 命令解析、Skill 配置传递、runner 创建 |
-| `core/skills/loader.py` | 文件查找、frontmatter、参数替换 |
-| `core/runner.py` | 白名单过滤、依赖组装、接收 Session 后台注册表 |
-| `core/agents/loader.py` | 角色配置加载 |
-| `core/agents/builtin/` | planner / executor / reviewer 内建定义 |
-| `core/subagent/tool.py` | spawn_agent 工具实现 |
-| `core/subagent/registry.py` | BackgroundTaskRegistry — run_id → Task + Context |
-| `core/loop.py` | 模型与工具循环、剩余步数提醒、耗尽后的无工具总结 |
-| `core/tools/builtin/read_file.py` | 文件分页、安全路径检查、按截断阈值控制页长 |
-| `core/config.py` | 子任务总时限、查询等待与收尾时限配置 |
-| `core/mcp/client.py` | MCP JSON-RPC 协议交互 |
-| `core/mcp/server.py` | 连接管理与工具发现 |
-| `core/mcp/tool.py` | McpTool → BaseTool 适配器 |
-
-## 已知边界
-
-| 边界 | 影响 |
-|------|------|
-| 空白名单的语义 | `[]` 和 `None` 都不额外限制候选工具；内建 `/review` 和 `/orchestrate` 均有明确白名单 |
-| reviewer 拥有 `bash` | "只读角色"不是完整操作系统级只读保证 |
-| TaskManager ≠ BackgroundTaskRegistry | planner 创建的 `task_create` 记录 ≠ 启动子 Agent |
-| 后台任务只保存在内存 | 同一 Session 可跨轮查询，默认 600 秒总时限；没有重启恢复、同级并发上限或结果自动清理 |
-| 角色 `model` 字段未使用 | SpawnAgent 仍复用父 provider，不自动切模型 |
-| McpTool 的 `params_model = None` | 远端 JSON Schema 未变成本地 Pydantic 校验 |
-| MCP 的支持范围 | 已识别 `result.isError` 并支持工具分页发现；仍未实现 Streamable HTTP 和完整多模态结果保留 |
-| MCP 协议版本 | 当前初始化只接受 `2024-11-05`，不能保证兼容任意最新服务器 |
-
-发现到的 MCP 工具也会传给子 Agent，但必须在相应角色白名单中获准。内建三个角色和 `/orchestrate` 默认没有加入这些外部工具名。
-
-## 验证步骤
-
-1. **启动程序**：两个 PowerShell 终端都从项目根目录激活 `.venv`，再分别运行下面的命令。
-2. **验证 Skill**：在 TUI 输入 `/review src/kama_claude/core/loop.py`
-3. **验证子 Agent**：输入 `/orchestrate 对 src/kama_claude/core/runner.py 做重构风险分析，不修改任何文件`
-4. **验证 MCP**：配置 stdio 类型的 filesystem server，请求读取测试文件
-
-终端一保持 Core 运行：
+终端一启动 Core，并保持运行：
 
 ```powershell
+cd "E:\Desktop\研究生文件\GitHub\KamaClaude"
 .\.venv\Scripts\Activate.ps1
+python -c "import sys; print(sys.executable)"
 python -m kama_claude.core
 ```
 
 终端二启动 TUI：
 
 ```powershell
+cd "E:\Desktop\研究生文件\GitHub\KamaClaude"
 .\.venv\Scripts\Activate.ps1
+python -c "import sys; print(sys.executable)"
 python -m kama_claude.tui
 ```
 
-需先配置模型凭据。以上任务是使用真实 Provider 的手动观察步骤，本次源码核对未发起真实模型请求，也未安装或调用官方 MCP 文件服务器。退出 TUI 用 `Ctrl+Q`，停止 Core 用其终端中的 `Ctrl+C`。
+Core 默认监听 `127.0.0.1:7437`。TUI 通过本地 TCP 连接它；TUI 和 Core 是两个进程，子 Agent 则在 Core 进程内部运行。
 
-## 深度指南
+在 TUI 输入“读取 README.md，说明当前 S8 的实施范围”，可以观察文本输出和工具调用。现有的 `/review`、`/orchestrate` 等 Skill 命令，以及 `/compact` 上下文压缩入口继续保留。
 
-> 完整的设计说明、代码片段、排查案例与验收清单请阅读 → [`docs/S7-Skills-Subagents.md`](docs/S7-Skills-Subagents.md)
+也可以在另一个 PowerShell 终端使用 CLI：
 
----
+```powershell
+cd "E:\Desktop\研究生文件\GitHub\KamaClaude"
+.\.venv\Scripts\Activate.ps1
+python -c "import sys; print(sys.executable)"
+kama ping
+kama chat
+```
 
-## 分支导航
+`kama ping` 用于检查 Core 连接；`kama chat` 启动当前交互式聊天。一次性任务使用现有命令 `kama run --goal "你的任务"`。
 
-| 分支 | 主题 |
-|------|------|
-| `stage/s1` | AgentLoop + EventBus + Run 闭环 |
-| `stage/s2` | daemon + IPC + 多客户端 |
-| `stage/s3` | 自主规划 + Trace + 八工具体系 |
-| `stage/s4` | Session 会话 + thread.jsonl + TUI |
-| `stage/s5` | 工具安全锁（Pydantic/审批/缓存/退避） |
-| `stage/s6` | 上下文治理（三层 context / compact） |
-| **`stage/s7`** | **← 你在这里** |
-| `s8` ⭐ | Windows 二次开发：SQLite 持久化 |
-| `s9` ⭐ | Windows 二次开发：统一摘要系统 |
+TUI 使用 `Ctrl+N` 新建会话、`Ctrl+L` 打开会话列表；运行中也能使用这两个快捷键。还支持 `/new`、`/sessions`、`/switch <session_id>`。切换会话不取消原会话的任务；窗口启动时优先打开最近未关闭的聊天会话。
 
-表中 `s8`、`s9` 是原资料列出的他人改造主题，不代表当前仓库已经实现或确定要实施的后续阶段。
+`Ctrl+Q` 只退出窗口，会话和 Core 任务继续保留；`/close` 才显式关闭空闲会话。停止 Core 使用其终端中的 `Ctrl+C`，这是主动取消，会将正在执行的 Run 终结。意外退出留下的中断 Run 才通过恢复命令继续。
+
+```powershell
+# 在已激活 .venv 的客户端终端执行；Core 终端保持运行
+kama session list
+kama session create --title "学习会话"
+kama chat --session <session_id>
+kama resume
+kama resume <run_id>
+kama resume <run_id> --decision pause
+kama resume <run_id> --decision abandon
+kama resume <run_id> --decision replay --tool-use-id <tool_use_id>
+```
+
+尖括号表示需要替换的 ID。TUI 的对应恢复入口是 `/resume`、`/resume <run_id>`、`/pause <run_id>`、`/abandon <run_id>` 和 `/replay <run_id> <tool_use_id>`。Replay 只授权该次未知调用的重放，仍会重新检查工具参数和执行权限。
+
+以上是根据源码核实的运行方法与预期操作，本轮未发起真实模型请求。
+
+## 当前组件与一次任务的交接
+
+| 组件 | 职责 | 本例接收与交出什么 |
+| --- | --- | --- |
+| TUI / CLI | 接收输入、发送请求、展示事件 | 把“读取 README.md……”发送给 Core，显示流式文本和工具进度 |
+| IPC Server / SessionManager | 接收请求、管理会话和当前一轮 | 根据 Session 找到历史，创建本次 Run |
+| AgentRunner | 组装本轮运行依赖 | 准备 Context、Provider、工具注册表及上下文处理 |
+| AgentLoop | 反复推进模型决策与工具执行 | 把消息交给 Provider，再处理模型返回的工具请求或最终回答 |
+| Provider | 与真实模型通信 | 发送 system、消息和工具说明，返回完整响应 |
+| 工具调用层 | 校验参数、权限、时限和调用身份 | 按工具名称找到本地实现，执行后返回 ToolResult |
+| SessionStore / RunJournal / 事件 | 保存历史和恢复点，通知界面 | 将消息、逐工具结果及游标提交到 SQLite，再推送已确认的事件 |
+
+以“读取 README.md，说明当前 S8 的实施范围”为例：
+
+1. TUI 创建会话后，把输入交给 Core。SessionManager 找到该会话，准备历史和本轮 Run。
+2. AgentRunner 创建运行上下文；AgentLoop 需要模型决定下一步，因此通过 Provider 发送当前消息及可用工具说明。
+3. 模型如果请求 `read_file`，Loop 把工具名与参数交给本地工具调用层。模型本身不直接读取本地文件。
+4. 本地读取完成后，ToolResult 返回 Loop，作为工具结果加入消息。若同一响应包含多个工具，Loop 按源码顺序处理，再把结果交给下一次模型调用。
+5. 每个工具结果、有效上下文、批次游标及完成事件在一个 SQLite 事务中提交。模型得到这些结果后继续回答；Run 和会话各自完成收尾，再通知 TUI 可以输入。
+
+完整模型响应先提交，随后才执行工具。重启时从这些交接处的恢复点重建新的执行协程，继续原 Run ID 和步骤计数。JSONL 事件文件用于观察；有效上下文和执行进度以 SQLite 为准。具体路径见 [S8 学习指南](docs/S8-学习指南.md)。
+
+## S8 实施顺序
+
+下面按当前实现列出 S8 的几块工作；开发验证入口是 `scripts/s8/verify.py`。
+
+| 阶段 | 主要工作 | 完成条件 |
+| --- | --- | --- |
+| S8.1 | SQLite schema、存储适配、旧 JSON/JSONL 迁移 | 历史无损；迁移可重复；失败可回滚且保留源资料 |
+| S8.2 | 会话接口、TUI 新建/列表/切换、CLI 指定会话 | 会话不串线；重启后能打开旧会话继续聊天 |
+| S8.3 | 运行记录、逐工具恢复点、持久化去重和事件顺序 | 已提交结果不重复执行；步骤预算与上下文一致 |
+| S8.4 | 原生 shell、Shell Worker、Windows Job Object | 超时、取消和强杀 Core 后，受管测试进程树退出 |
+| S8.5 | Run 接管、父子任务恢复、人工恢复决策 | 同一 Run 只有一个恢复者；未知副作用暂停处理 |
+| S8.6 | 故障注入、S0～S7 回归、协议及学习文档 | 验证脚本覆盖 24 类故障场景，学习资料集中为指南和问答 |
+
+实施时保留 `bash` 的 Bash 语义，新增 Windows 原生 `shell` 入口，二者共用进程管理。现有 S6 的上下文压缩和截断继续工作；S9 的独立策略改造不在本次范围内。
+
+恢复有一个必须明确的边界：工具可能已经写入文件或向外部服务发出操作，但结果还没提交到数据库，此时不能证明它是否完成。S8 将这类调用标记为结果未知并暂停，让用户决定是否重放；不能承诺任意外部操作在崩溃前后恰好执行一次。已确认结果直接复用，明确只读的调用可按恢复规则重试。
+
+## 数据与兼容范围
+
+会话目录由 `KAMA_SESSIONS_DIR` 指定，默认是 `~/.kama/sessions`。SQLite 默认位于其中的 `state.sqlite3`，可用 `KAMA_DATABASE` 或 TOML 的 `[storage].database` 指定。数据库启用外键、WAL、FULL 同步和专用串行线程；Core 对同一数据库持有进程所有权锁并记录实例代次和心跳。
+
+SQLite 是会话与执行状态的主存储；`notes.md`、项目 context Markdown、任务卡、运行产物和事件 JSONL 保留原路径。自动/手动 compact 都保留数据库历史归档；旧文件后端继续用于兼容读取和回归，实际 Core 使用数据库后端。
+
+Core 首次启动会备份并导入旧会话的 `meta.json`、`thread.jsonl` 和事件；可重复执行，并输出 `migration-report.json`。源文件保留，损坏行在报告中列出，已导入源发生变化时报告冲突。没有可靠恢复点的旧 Run 只导入历史，不伪造可继续执行的状态。显式迁移和 JSONL 导出入口见运行手册。
+
+Skill、角色、前后台子 Agent、MCP stdio 和自定义裸 TCP 支持继续保留。父子 Run 和完成结果现在持久保存，运行中的 Python Task 仍由 Core 内存管理。当前没有 Streamable HTTP；角色工具白名单不能代替操作系统隔离。Windows 原生 `shell` 使用系统 `cmd.exe`，`bash` 保留 Bash 语义；没有 Git Bash 时仍可使用原生 `shell`。
+
+## 文档导航
+
+- [S8 学习指南](docs/S8-学习指南.md)：按执行顺序串起 SQLite、Loop、Worker 与恢复，包含启动、会话和迁移命令。
+- [S8 问答回顾](docs/S8-问答回顾.md)：合并重复追问，解释收发时机、Loop、消息压缩、恢复和 Worker。
+- [S7 Skills / Subagents / MCP](docs/S7-Skills-Subagents.md)：现有角色、子任务和外部工具的设计资料。
+- [S7 问答回顾](docs/S7-问答回顾.md)：源码阅读中的关键交接与排查说明。
+- [S6 上下文压缩](docs/S6-Compact.md)：现有 context、截断和 compact 机制。
+- [S5 工具安全](docs/S5-Tool-Safety.md)：参数校验、审批、超时和重试机制。
+- [S4 学习指南](docs/S4-学习指南.md)：会话与多轮聊天的现有执行路径。
+- [WIRE_PROTOCOL.md](WIRE_PROTOCOL.md)：当前 Core 与客户端的通信协议。
+- [分支学习讲解规范](分支学习讲解规范.md)：本项目的源码核实和讲解约定。
+
+故障测试使用确定性 Provider 驱动真实 Core、TCP、SQLite、本地工具和 MCP stdio，用于内部验收；它们不代表真实模型任务已经验证。真实模型运行仍使用上面的 Core/TUI/CLI 正式入口。
