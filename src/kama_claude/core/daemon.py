@@ -19,6 +19,12 @@ from kama_claude.core.bus.commands import (
     EventSubscribeResult,
     EventUnsubscribeCommand,
     EventUnsubscribeResult,
+    MemoryForgetCommand,
+    MemoryForgetResult,
+    MemoryListCommand,
+    MemoryListResult,
+    MemorySetCommand,
+    MemorySetResult,
     PermissionRespondCommand,
     PermissionRespondResult,
     PingCommand,
@@ -46,11 +52,12 @@ from kama_claude.core.bus.events import RunFinishedEvent
 from kama_claude.core.config import KamaConfig, get_config
 from kama_claude.core.events.bus import EventBus
 from kama_claude.core.ipc.broadcaster import IpcEventBroadcaster
-from kama_claude.core.ipc.protocol import HandlerError
+from kama_claude.core.ipc.protocol import INVALID_PARAMS, HandlerError
 from kama_claude.core.ipc.replay import EventReplay
 from kama_claude.core.ipc.server import SocketServer, get_connection_writer
 from kama_claude.core.logging_setup import setup_logging
 from kama_claude.core.mcp.server import McpServerManager
+from kama_claude.core.memory.project import MEMORY_PAGE_SIZE, ProjectMemoryStore
 from kama_claude.core.permissions.manager import PermissionManager
 from kama_claude.core.persistence.database import StorageError
 from kama_claude.core.persistence.migration import migrate_legacy
@@ -227,6 +234,47 @@ class CoreApp:
         return SessionOpenResult(
             session=(await self._session_manager().open(cmd.session_id)).to_dict()
         )
+
+    async def _memory_scope(self, session_id: str) -> tuple[ProjectMemoryStore, Path]:
+        store = self._get_store()
+        if store.db is None:
+            raise StorageError("project memory requires SQLite")
+        try:
+            session = await store.async_call("read_meta", session_id)
+        except FileNotFoundError as exc:
+            raise HandlerError(INVALID_PARAMS, "session not found") from exc
+        directory = Path(session.project_dir)
+        if not directory.is_dir():
+            raise HandlerError(INVALID_PARAMS, "session project directory does not exist")
+        return ProjectMemoryStore(store.db), directory
+
+    async def _memory_set_handler(self, params: dict[str, Any]) -> MemorySetResult:
+        cmd = MemorySetCommand.model_validate(params)
+        store, directory = await self._memory_scope(cmd.session_id)
+        try:
+            entry = await store.save(directory, cmd.key, cmd.content, cmd.session_id)
+        except ValueError as exc:
+            raise HandlerError(INVALID_PARAMS, str(exc)) from exc
+        return MemorySetResult(memory=entry)
+
+    async def _memory_list_handler(self, params: dict[str, Any]) -> MemoryListResult:
+        cmd = MemoryListCommand.model_validate(params)
+        store, directory = await self._memory_scope(cmd.session_id)
+        entries = await store.entries(directory, limit=MEMORY_PAGE_SIZE + 1, offset=cmd.offset)
+        has_more = len(entries) > MEMORY_PAGE_SIZE
+        return MemoryListResult(
+            memories=entries[:MEMORY_PAGE_SIZE],
+            next_offset=cmd.offset + MEMORY_PAGE_SIZE if has_more else None,
+        )
+
+    async def _memory_forget_handler(self, params: dict[str, Any]) -> MemoryForgetResult:
+        cmd = MemoryForgetCommand.model_validate(params)
+        store, directory = await self._memory_scope(cmd.session_id)
+        try:
+            deleted = await store.forget(directory, cmd.key)
+        except ValueError as exc:
+            raise HandlerError(INVALID_PARAMS, str(exc)) from exc
+        return MemoryForgetResult(deleted=deleted)
 
     async def _run_list_handler(self, params: dict[str, Any]) -> RunListResult:
         cmd = RunListCommand.model_validate(params)
@@ -418,6 +466,9 @@ class CoreApp:
             "session.compact": self._session_compact_handler,
             "session.list": self._session_list_handler,
             "session.open": self._session_open_handler,
+            "memory.set": self._memory_set_handler,
+            "memory.list": self._memory_list_handler,
+            "memory.forget": self._memory_forget_handler,
             "permission.respond": self._permission_respond_handler,
             "run.list": self._run_list_handler,
             "run.resume": self._run_resume_handler,

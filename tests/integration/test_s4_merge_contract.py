@@ -17,7 +17,7 @@ from kama_claude.core.daemon import CoreApp
 from kama_claude.core.events.bus import EventBus
 from kama_claude.core.ipc.client import IpcError, SocketClient
 from kama_claude.core.ipc.server import SocketServer
-from kama_claude.core.llm.types import LlmResponse, ToolCallBlock
+from kama_claude.core.llm.types import LlmResponse
 from kama_claude.core.session.manager import SESSION_BUSY
 from kama_claude.tui.app import ChatTextArea, KamaTuiApp
 
@@ -72,17 +72,15 @@ async def connected(port: int) -> AsyncGenerator[SocketClient, None]:
         await asyncio.gather(loop, return_exceptions=True)
 
 
-# 功能：两轮会话通过真实 IPC 共享 thread 与 notes，并将每轮事件写入独立目录
-# 设计：只替换外部模型，第一轮实际调用 note_save，第二轮检查完整历史和注入的 system prompt
-async def test_chat_history_notes_and_session_run_files(
+# 两轮会话只通过历史延续，每轮仍有独立的事件文件。
+async def test_chat_history_and_session_run_files(
     session_core: tuple[CoreApp, int],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     core, port = session_core
     seen: list[tuple[list[dict[str, Any]], str | None]] = []
 
-    class NotesProvider:
-        # 第一轮保存笔记并回答，第二轮根据真实历史继续回答
+    class HistoryProvider:
         async def chat(
             self,
             messages: list[dict[str, object]],
@@ -94,19 +92,12 @@ async def test_chat_history_notes_and_session_run_files(
             system: str | None = None,
         ) -> LlmResponse:
             seen.append((copy.deepcopy(messages), system))
-            assert any(tool["name"] == "note_save" for tool in tool_schemas)
-            if len(seen) == 1:
-                return LlmResponse(
-                    stop_reason="tool_use",
-                    tool_calls=[
-                        ToolCallBlock("note-1", "note_save", {"content": "本项目使用 Python 3.12"}),
-                    ],
-                )
+            assert all(tool["name"] != "note_save" for tool in tool_schemas)
             return LlmResponse(
-                stop_reason="end_turn", text="已保存" if len(seen) == 2 else "继续说明"
+                stop_reason="end_turn", text="本项目使用 Python 3.12" if len(seen) == 1 else "继续说明"
             )
 
-    monkeypatch.setattr(runner, "AnthropicProvider", lambda model: NotesProvider())
+    monkeypatch.setattr(runner, "AnthropicProvider", lambda model: HistoryProvider())
     async with connected(port) as client:
         created = await client.send_command("session.create", {"mode": "chat"})
         sid = created["session_id"]
@@ -122,10 +113,11 @@ async def test_chat_history_notes_and_session_run_files(
             results.append(result["run_id"])
         history = await client.send_command("session.get_history", {"session_id": sid})
         assert history["status"] == "waiting_for_input"
-        assert len(history["messages"]) == 6
+        assert len(history["messages"]) == 4
         assert seen[-1][0][-1] == {"role": "user", "content": "请继续说明"}
         assert seen[-1][0][0] == {"role": "user", "content": "记住项目版本"}
-        assert "本项目使用 Python 3.12" in (seen[-1][1] or "")
+        assert "本项目使用 Python 3.12" in str(seen[-1][0])
+        assert "本项目使用 Python 3.12" not in (seen[-1][1] or "")
         manager = core._session_manager()
         assert manager._store.read_meta(sid).status == "waiting_for_input"
         assert manager._store.read_meta(sid).run_ids == results

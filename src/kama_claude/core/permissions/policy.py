@@ -44,7 +44,6 @@ DEFAULT_POLICIES: dict[str, ToolPolicy] = {
     "write_file": ToolPolicy(default=PermissionDecision.ASK),
     "read_file": ToolPolicy(default=PermissionDecision.ALLOW),
     "list_dir": ToolPolicy(default=PermissionDecision.ALLOW),
-    "note_save": ToolPolicy(default=PermissionDecision.ALLOW),
 }
 
 # 未在 DEFAULT_POLICIES 中登记的工具的兜底策略
@@ -57,7 +56,6 @@ _PREVIEW_KEY: dict[str, str] = {
     "read_file": "path",
     "write_file": "path",
     "list_dir": "path",
-    "note_save": "content",
 }
 _PREVIEW_MAX = 60
 

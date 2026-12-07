@@ -59,7 +59,7 @@ class PermissionConfig:
 
 @dataclass
 class CompactionConfig:
-    auto_threshold: float = 0.0  # 0 禁用自动压缩，默认使用手动 /compact
+    auto_threshold: float = 0.0  # 0 关闭按水位提前压缩，请求超预算时仍尝试压缩
     tool_result_limit: int = 8_000  # tool_result 截断触发字符数
     tool_result_keep: int = 4_000  # 截断后保留的前缀字符数
 

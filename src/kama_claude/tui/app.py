@@ -83,7 +83,6 @@ def _param_summary(tool_name: str, params: dict[str, Any], max_len: int = 72) ->
         "write_file": ("path",),
         "list_dir": ("path", "max_depth"),
         "bash": ("command",),
-        "note_save": ("content",),
     }
     parts = [f"{key}={params[key]!r}" for key in keys_by_tool.get(tool_name, ()) if key in params]
     if not parts:
@@ -159,8 +158,6 @@ class ToolCallBlock(Widget):
             color, icon, status = (
                 ("red", "✗", "failed") if self._is_error else ("green", "✓", "done")
             )
-            if self._tool_name == "note_save" and not self._is_error:
-                status = "remembered"
             return (
                 f"  [{color}]{icon}[/{color}] [bold]{name}[/bold]  "
                 f"[{color}]{status}[/{color}]  [dim]{self._elapsed_ms}ms  ▸ click to expand[/dim]"

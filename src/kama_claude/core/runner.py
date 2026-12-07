@@ -9,7 +9,12 @@ from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 
-from kama_claude.core.bus.events import RunFinishedEvent, RunInterruptedEvent, RunStartedEvent
+from kama_claude.core.bus.events import (
+    LlmTokenEvent,
+    RunFinishedEvent,
+    RunInterruptedEvent,
+    RunStartedEvent,
+)
 from kama_claude.core.compact.compactor import Compactor
 from kama_claude.core.config import KamaConfig
 from kama_claude.core.context import ExecutionContext
@@ -19,7 +24,9 @@ from kama_claude.core.llm.base import LLMProvider
 from kama_claude.core.llm.provider import AnthropicProvider
 from kama_claude.core.loop import AgentLoop
 from kama_claude.core.mcp.server import McpServerManager
+from kama_claude.core.memory.intent import explicit_fact
 from kama_claude.core.memory.loader import load_context_file
+from kama_claude.core.memory.project import ProjectMemoryStore
 from kama_claude.core.permissions.manager import PermissionManager
 from kama_claude.core.persistence.database import StorageError
 from kama_claude.core.persistence.journal import (
@@ -32,13 +39,14 @@ from kama_claude.core.runs import RUNS_DIR, new_run_id
 from kama_claude.core.runtime import execution_directory, project_path
 from kama_claude.core.session.model import Session
 from kama_claude.core.session.store import SessionStore
+from kama_claude.core.skills.loader import SkillLoader
 from kama_claude.core.subagent.registry import BackgroundTaskRegistry
 from kama_claude.core.subagent.tool import AgentResultTool, SpawnAgentTool
 from kama_claude.core.task.manager import TaskManager
+from kama_claude.core.tools.base import RETIRED_NOTE_TOOL
 from kama_claude.core.tools.builtin import (
     BashTool,
     ListDirTool,
-    NoteSaveTool,
     ReadFileTool,
     ShellTool,
     TaskCreateTool,
@@ -104,7 +112,7 @@ class AgentRunner:
         tool_whitelist: list[str] | None = None,
         journal: RunJournal | None = None,
     ) -> ToolRegistry:
-        allowed: set[str] | None = set(tool_whitelist) if tool_whitelist else None
+        allowed: set[str] | None = set(tool_whitelist) if tool_whitelist is not None else None
 
         def _ok(name: str) -> bool:
             return allowed is None or name in allowed
@@ -147,15 +155,6 @@ class AgentRunner:
         ]:
             if _ok(t.name):
                 registry.register(t)
-        if (
-            session is not None
-            and session.mode == "chat"
-            and store is not None
-            and run_id is not None
-        ):
-            note_tool = NoteSaveTool(store, session.id, run_id)
-            if _ok(note_tool.name):
-                registry.register(note_tool)
         if provider is not None and bus is not None and run_id is not None:
             runs_dir = child_runs_dir or self._runs_dir
             if _ok("spawn_agent"):
@@ -330,10 +329,17 @@ class AgentRunner:
 
             self._config.compaction = CompactionConfig(**metadata.get("compaction", {}))
             self._config.subagent = SubagentConfig(**metadata.get("subagent", {}))
+        explicit = None
+        if (
+            session is not None and session.mode == "chat" and journal is not None
+            and skill_name is None and (not resume or metadata.get("explicit_project_memory"))
+        ):
+            explicit = explicit_fact(goal)
+        project_memory = ""
         if session is not None and store is not None:
             run_path = store.runs_dir(session.id) / run_id
             # Manager 已先写入本轮 user 消息，所以 history 含“旧记录 + 当前这条问题”。
-            # 这里不要再把 goal 追加一次。notes 是本轮开始时的快照，下一轮才重新读文件。
+            # 这里不要再把 goal 追加一次。
             # 数据库只读 active=1 的消息，可能包含摘要；下面再放进本次 context.messages。
             history = await store.async_call(
                 "read_messages",
@@ -342,10 +348,13 @@ class AgentRunner:
                 keep=self._config.compaction.tool_result_keep,
                 truncate=False,
             )
-            notes = await store.async_call("read_notes", session.id)
+            if store.db is not None and not resume and explicit is None:
+                project_memory = await ProjectMemoryStore(store.db).reference(
+                    Path(session.project_dir), goal,
+                )
         else:
             run_path = self._runs_dir / run_id
-            history, notes = [], ""
+            history = []
         run_path.mkdir(parents=True, exist_ok=True)
 
         bus = self._bus if self._bus is not None else EventBus()
@@ -359,7 +368,7 @@ class AgentRunner:
             goal=goal,
             max_steps=self._config.agent.max_steps,
             prefill_messages=history,
-            session_notes=notes,
+            project_memory=project_memory,
             system_prompt_override=system_prompt_override,
             global_context=load_context_file(
                 Path(os.environ.get("KAMA_GLOBAL_CONTEXT_FILE", "~/.kama/context.md")).expanduser()
@@ -372,6 +381,16 @@ class AgentRunner:
             # 继续原任务要用保存的完整 Context，包括 step、thinking 和工具结果；
             # 不能只拿最后一句用户输入重新初始化，否则会丢进度或重置预算。
             context = restore_context(journal.state["context"])
+            if (
+                metadata.get("skill_name") == "summarize"
+                and RETIRED_NOTE_TOOL in (metadata.get("tool_names") or [])
+            ):
+                skills = SkillLoader()
+                summary_skill = skills.resolve("summarize")
+                if summary_skill is not None:
+                    context.system_prompt_override = skills.render_prompt(
+                        summary_skill, metadata.get("skill_arguments", ""),
+                    )
         on_messages = (
             # partial 先填好会话 ID 和 Run ID，返回一个待调用的函数，此刻还没写入消息。
             # Loop 之后调用 on_messages(new_messages)，才会进入同一个 Store 的 append_messages。
@@ -400,6 +419,22 @@ class AgentRunner:
             cancelled = False
             storage_failed = False
             try:
+                if explicit is not None and journal is not None and session is not None:
+                    await journal.initialize(context, metadata or {
+                        "goal": goal, "tool_names": [], "explicit_project_memory": True,
+                    })
+                    saved = await ProjectMemoryStore(journal.db).remember_explicit(
+                        Path(session.project_dir), explicit, session.id, run_id,
+                    )
+                    action = "项目记忆已处理"
+                    if saved and saved.status == "saved":
+                        action = "已保存项目记忆"
+                    context.result = f"{action} `{explicit[0]}`。"
+                    context.add_assistant_message([{"type": "text", "text": context.result}])
+                    context.mark_success()
+                    await bus.publish(LlmTokenEvent(run_id=run_id, token=context.result, ts=_now()))
+                    return context
+
                 provider: LLMProvider = self._provider or AnthropicProvider(
                     metadata.get("model", self._config.llm.default_model)
                 )
@@ -414,7 +449,7 @@ class AgentRunner:
                 # 接着把登记好工具的 registry 交给 Loop，后面才能按名字取回工具对象。
                 # /orchestrate 的五个工具名在这里过滤候选对象，成为父模型可见的工具清单。
                 registry = self._build_registry(
-                    # 任务卡仍按 Run 保存，每轮新建管理器；跨轮共享的是消息和 notes。
+                    # 任务卡按 Run 保存，跨轮从会话历史继续。
                     TaskManager(run_path / ".tasks"),
                     session=session,
                     store=store,
@@ -431,9 +466,8 @@ class AgentRunner:
                 if journal is not None:
                     # 本次新建的 Registry 持有实际工具对象；先核验原 Run 所需工具是否仍可用，
                     # 再把可序列化的配置交给 Journal，不保存 Provider、socket 或 API 密钥。
-                    if resume and set(metadata.get("tool_names", [])) - {
-                        str(t["name"]) for t in registry.tool_schemas()
-                    }:
+                    required = set(metadata.get("tool_names") or []) - {RETIRED_NOTE_TOOL}
+                    if resume and required - {str(t["name"]) for t in registry.tool_schemas()}:
                         raise RecoveryRequired(
                             "required tools/MCP server unavailable; reconnect before resume"
                         )
@@ -472,8 +506,7 @@ class AgentRunner:
                         session.id if session is not None else "",
                         tool_result_limit=self._config.compaction.tool_result_limit,
                         tool_result_keep=self._config.compaction.tool_result_keep,
-                        # Compactor 先用摘要替换 messages，再调用这里保存；保存后不再追加一次摘要。
-                        persist=(lambda ctx: journal.save(ctx, "compacted")) if journal else None,
+                        persist=journal.save_compaction if journal else None,
                     ),
                     compact_threshold=self._config.compaction.auto_threshold,
                     tool_result_limit=self._config.compaction.tool_result_limit,

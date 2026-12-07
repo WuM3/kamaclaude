@@ -295,20 +295,12 @@ class SessionStore:
         finally:
             temporary.unlink(missing_ok=True)
 
-    # 读取 notes.md 全文，文件不存在时返回空字符串
+    # Legacy notes are historical material available for explicit export.
     def read_notes(self, sid: str) -> str:
-        # 主动笔记仍在单独文件中；Runner 每个新 Run 开始时读它，与数据库里的聊天历史分开。
         path = self.session_dir(sid) / "notes.md"
         if not path.exists():
             return ""
         return path.read_text(encoding="utf-8")
-
-    # 将一条主动笔记追加到 notes.md
-    def append_note(self, sid: str, content: str, run_id: str) -> None:
-        path = self.session_dir(sid)
-        path.mkdir(parents=True, exist_ok=True)
-        with (path / "notes.md").open("a", encoding="utf-8") as f:
-            f.write(f"## Note ({_now()}, {run_id})\n{content}\n\n")
 
     def export(self, sid: str, destination: Path) -> None:
         """Explicit compatibility export; exports never drive live execution."""

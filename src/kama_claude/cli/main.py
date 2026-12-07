@@ -19,6 +19,8 @@ core_app = typer.Typer(help="Manage the core daemon", no_args_is_help=True)
 app.add_typer(core_app, name="core")
 session_app = typer.Typer(help="List, create and close persistent Sessions", no_args_is_help=True)
 app.add_typer(session_app, name="session")
+memory_app = typer.Typer(help="Manage project memory through a Session", no_args_is_help=True)
+app.add_typer(memory_app, name="memory")
 
 
 class TraceLayer(StrEnum):
@@ -76,7 +78,7 @@ def chat(
     cmd_chat(config, session)
 
 
-def _session_request(method: str, params: dict[str, object]) -> None:
+def _core_request(method: str, params: dict[str, object]) -> None:
     from kama_claude.cli.commands.session import request
 
     try:
@@ -89,7 +91,7 @@ def _session_request(method: str, params: dict[str, object]) -> None:
 
 @session_app.command("list")
 def session_list() -> None:
-    _session_request("session.list", {})
+    _core_request("session.list", {})
 
 
 @session_app.command("create")
@@ -97,7 +99,7 @@ def session_create(
     title: Annotated[str, typer.Option("--title")] = "",
     project_dir: Annotated[Path, typer.Option("--project-dir")] = Path("."),
 ) -> None:
-    _session_request(
+    _core_request(
         "session.create",
         {"mode": "chat", "title": title, "project_dir": str(project_dir.resolve())},
     )
@@ -105,7 +107,32 @@ def session_create(
 
 @session_app.command("close")
 def session_close(session_id: str) -> None:
-    _session_request("session.close", {"session_id": session_id})
+    _core_request("session.close", {"session_id": session_id})
+
+
+@memory_app.command("set", help="Save or update a fact for the Session's project")
+def memory_set(
+    key: str,
+    content: str,
+    session_id: Annotated[str, typer.Option("--session", help="Source Session ID")],
+) -> None:
+    _core_request("memory.set", {"session_id": session_id, "key": key, "content": content})
+
+
+@memory_app.command("list", help="List facts saved for the Session's project")
+def memory_list(
+    session_id: Annotated[str, typer.Option("--session", help="Session ID")],
+    offset: Annotated[int, typer.Option("--offset", min=0, help="Start of the next page")] = 0,
+) -> None:
+    _core_request("memory.list", {"session_id": session_id, "offset": offset})
+
+
+@memory_app.command("forget", help="Remove a fact from the Session's project")
+def memory_forget(
+    key: str,
+    session_id: Annotated[str, typer.Option("--session", help="Session ID")],
+) -> None:
+    _core_request("memory.forget", {"session_id": session_id, "key": key})
 
 
 class RecoveryDecision(StrEnum):

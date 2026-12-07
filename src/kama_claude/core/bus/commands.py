@@ -5,6 +5,7 @@ from typing import Annotated, Any, Literal
 from pydantic import Discriminator, Field
 
 from kama_claude.core.bus.base import ProtocolModel
+from kama_claude.core.memory.model import ProjectMemory
 from kama_claude.core.session.model import SessionMode, SessionStatus
 
 
@@ -161,6 +162,38 @@ class SessionCompactResult(ProtocolModel):
     saved_tokens: int
 
 
+class MemorySetCommand(ProtocolModel):
+    type: Literal["memory.set"] = "memory.set"
+    session_id: str
+    key: str
+    content: str
+
+
+class MemorySetResult(ProtocolModel):
+    memory: ProjectMemory
+
+
+class MemoryListCommand(ProtocolModel):
+    type: Literal["memory.list"] = "memory.list"
+    session_id: str
+    offset: int = Field(default=0, ge=0)
+
+
+class MemoryListResult(ProtocolModel):
+    memories: list[ProjectMemory]
+    next_offset: int | None = None
+
+
+class MemoryForgetCommand(ProtocolModel):
+    type: Literal["memory.forget"] = "memory.forget"
+    session_id: str
+    key: str
+
+
+class MemoryForgetResult(ProtocolModel):
+    deleted: bool
+
+
 # 根据 type 字段决定命令类型的判别联合
 Command = Annotated[
     PingCommand
@@ -175,6 +208,9 @@ Command = Annotated[
     | EventUnsubscribeCommand
     | SessionListCommand
     | SessionOpenCommand
+    | MemorySetCommand
+    | MemoryListCommand
+    | MemoryForgetCommand
     | RunListCommand
     | RunResumeCommand,
     # S8 session/recovery operations share the same validated wire models.

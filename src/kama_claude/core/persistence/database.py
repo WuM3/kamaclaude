@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 T = TypeVar("T")
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 3
 TERMINAL = {"success", "failed", "cancelled", "abandoned"}
 
 
@@ -98,6 +98,28 @@ CREATE TABLE migrations (
  source TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, report TEXT NOT NULL, ts TEXT NOT NULL
 );
 """
+
+_PROJECT_MEMORY_SCHEMA = """
+CREATE TABLE project_memories (
+    project_id TEXT NOT NULL,
+    key TEXT NOT NULL,
+    content TEXT NOT NULL,
+    source_session_id TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, key)
+);
+"""
+
+_MEMORY_V3_STATEMENTS = (
+    "ALTER TABLE project_memories ADD COLUMN write_method TEXT NOT NULL DEFAULT 'manual' "
+    "CHECK(write_method IN ('manual','explicit','extracted'))",
+    "ALTER TABLE project_memories ADD COLUMN source_run_id TEXT REFERENCES runs(id)",
+    """CREATE TABLE memory_run_actions (
+        run_id TEXT NOT NULL REFERENCES runs(id),
+        kind TEXT NOT NULL CHECK(kind IN ('explicit','extract')),
+        PRIMARY KEY (run_id, kind)
+    )""",
+)
 
 
 def put_session(conn: sqlite3.Connection, data: dict[str, Any]) -> None:
@@ -238,7 +260,7 @@ class Database:
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute(f"PRAGMA busy_timeout={int(timeout)}")
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, SCHEMA_VERSION):
+            if version not in (0, 1, 2, SCHEMA_VERSION):
                 raise StorageError(
                     f"unsupported SQLite schema {version}; expected {SCHEMA_VERSION}"
                 )
@@ -251,8 +273,24 @@ class Database:
                 conn.executescript(
                     "BEGIN IMMEDIATE;\n"
                     + _SCHEMA
+                    + _PROJECT_MEMORY_SCHEMA
+                    + ";\n".join(_MEMORY_V3_STATEMENTS)
+                    + ";"
                     + f"\nPRAGMA user_version={SCHEMA_VERSION};\nCOMMIT;"
                 )
+            elif version < SCHEMA_VERSION:
+                with conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    # Another opener may have migrated while we waited for the write lock.
+                    version = conn.execute("PRAGMA user_version").fetchone()[0]
+                    if version == 1:
+                        conn.execute(_PROJECT_MEMORY_SCHEMA)
+                    if version in (1, 2):
+                        for statement in _MEMORY_V3_STATEMENTS:
+                            conn.execute(statement)
+                        conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+                    elif version != SCHEMA_VERSION:
+                        raise StorageError(f"unsupported SQLite schema {version}")
         except (sqlite3.Error, StorageError) as exc:
             if hasattr(self, "_conn"):
                 self._conn.close()

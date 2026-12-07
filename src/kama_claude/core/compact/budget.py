@@ -1,10 +1,65 @@
 from __future__ import annotations
 
+import json
 from copy import deepcopy
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from kama_claude.core.llm.base import LLMProvider
 
 TOOL_RESULT_LIMIT = 8_000
 TOOL_RESULT_KEEP = 4_000
+DEFAULT_CONTEXT_WINDOW = 200_000
+MAX_OUTPUT_TOKENS = 8_192
+
+
+class ContextBudgetExceeded(RuntimeError):
+    pass
+
+
+def input_token_limit(provider: LLMProvider) -> int:
+    limit = getattr(provider, "input_token_limit", None)
+    if type(limit) is int and limit > 0:
+        return limit
+    return DEFAULT_CONTEXT_WINDOW - MAX_OUTPUT_TOKENS
+
+
+def estimate_tokens(text: str) -> int:
+    # UTF-8 bytes allow more room for Chinese and code than a character-count heuristic.
+    return (len(text.encode("utf-8")) + 2) // 3
+
+
+def estimate_request_tokens(
+    messages: list[dict[str, Any]],
+    *,
+    system: str = "",
+    tools: list[dict[str, object]] | None = None,
+) -> int:
+    payload = json.dumps(
+        {"system": system, "tools": tools or [], "messages": messages},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return estimate_tokens(payload) + 32 + len(messages) * 4 + len(tools or []) * 8
+
+
+def user_prompt_positions(messages: list[dict[str, Any]]) -> list[int]:
+    # The tool protocol also uses the user role for tool_result messages.
+    positions: list[int] = []
+    for index, message in enumerate(messages):
+        if message.get("role") != "user":
+            continue
+        content = message.get("content")
+        if isinstance(content, str) or (
+            isinstance(content, list)
+            and content
+            and all(
+                isinstance(block, dict) and block.get("type") != "tool_result"
+                for block in content
+            )
+        ):
+            positions.append(index)
+    return positions
 
 
 # 对消息列表中超长的 tool_result 内容做内存截断，返回处理后的新列表

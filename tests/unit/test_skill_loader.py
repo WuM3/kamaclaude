@@ -75,8 +75,7 @@ allowed_tools:
     assert "$ARGUMENTS" in skill.system_prompt_template
 
 
-# 功能：无 frontmatter 的 Markdown 文件仍可加载，allowed_tools 为空列表
-# 设计：写入纯正文 Markdown，断言解析成功且 allowed_tools=[]
+# 无工具清单的技能继承默认工具，显式空列表则禁用工具。
 def test_no_frontmatter(tmp_path: Path) -> None:
     from kama_claude.core.skills.loader import _parse_skill_file
 
@@ -85,7 +84,7 @@ def test_no_frontmatter(tmp_path: Path) -> None:
     p.write_text(content, encoding="utf-8")
     skill = _parse_skill_file(p)
     assert skill.name == "plain"
-    assert skill.allowed_tools == []
+    assert skill.allowed_tools is None
     assert "你是助手" in skill.system_prompt_template
 
 

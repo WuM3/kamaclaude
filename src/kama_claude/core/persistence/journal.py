@@ -20,7 +20,7 @@ from kama_claude.core.persistence.database import (
     put_event,
     replace_thread,
 )
-from kama_claude.core.tools.base import ToolResult
+from kama_claude.core.tools.base import RETIRED_NOTE_TOOL, ToolResult
 
 __all__ = ["RunJournal", "RecoveryRequired", "context_state", "restore_context", "recover_run"]
 
@@ -34,7 +34,9 @@ def context_state(context: ExecutionContext) -> dict[str, Any]:
 
 
 def restore_context(state: dict[str, Any]) -> ExecutionContext:
-    return ExecutionContext(**state)
+    restored = dict(state)
+    restored.pop("session_notes", None)
+    return ExecutionContext(**restored)
 
 
 class RunJournal:
@@ -68,6 +70,11 @@ class RunJournal:
         if not self.state:
             await self.save(context, "ready")
 
+    async def save_compaction(self, context: ExecutionContext) -> None:
+        # A request prepared in the model phase must resume the same step after a restart.
+        phase = "model" if self.state.get("phase") == "model" else "compacted"
+        await self.save(context, phase, compacted=True)
+
     async def save(
         self,
         context: ExecutionContext,
@@ -78,6 +85,7 @@ class RunJournal:
         completed_tool: tuple[ToolCallBlock, ToolResult] | None = None,
         events: list[BaseModel] | None = None,
         terminal: bool = False,
+        compacted: bool = False,
     ) -> None:
         # phase 说明下次从模型还是工具继续；tool_index 是同批工具中下一项的位置。
         # 例如两个工具完成了第一个，就保存 tool_index=1，而不是重新执行整批。
@@ -115,7 +123,7 @@ class RunJournal:
                 context.messages,
                 self.run_id,
             )
-            if phase == "compacted":
+            if compacted:
                 conn.execute(
                     "INSERT INTO summaries(session_id,run_id,messages,ts) VALUES(?,?,?,?)",
                     (self.sid, self.run_id, dumps(context.messages), now()),
@@ -181,8 +189,10 @@ class RunJournal:
                     )
                 if row["status"] == "completed":
                     return ToolResult(**json.loads(row["result"]))
-                if row["status"] in ("executing", "unknown") and not (
-                    safe and row["recovery_safe"]
+                if (
+                    row["status"] in ("executing", "unknown")
+                    and tc.name != RETIRED_NOTE_TOOL
+                    and not (safe and row["recovery_safe"])
                 ):
                     # 原记录与当前工具都声明可安全恢复，才允许自动重试未知调用。
                     raise RecoveryRequired(
@@ -263,8 +273,8 @@ async def recover_run(
             raise RecoveryRequired(f"run cannot be resumed from {row['status']}")
         unknown = conn.execute(
             "SELECT * FROM tool_calls WHERE run_id=? AND status IN ('executing','unknown') "
-            "AND recovery_safe=0",
-            (run_id,),
+            "AND recovery_safe=0 AND name<>?",
+            (run_id, RETIRED_NOTE_TOOL),
         ).fetchall()
         if decision == "replay":
             # Replay 必须指明一个未知调用，保存当时的工具名和参数，不能批量放行。

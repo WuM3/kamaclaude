@@ -285,6 +285,32 @@ async def test_llm_api_error_marks_failed() -> None:
     assert ctx.reason == "llm_error"
 
 
+@pytest.mark.parametrize("oversized", ["goal", "system", "tools"])
+async def test_preflight_rejects_irreducible_request_before_model_call(
+    oversized: str,
+) -> None:
+    provider = _MockProvider([])
+    provider.input_token_limit = 1_000
+    chat = AsyncMock()
+    provider.chat = chat
+    material = "超长内容" * 500
+    context = ExecutionContext(
+        "r1", material if oversized == "goal" else "本轮问题", 5,
+        global_context=material if oversized == "system" else "",
+    )
+    registry = ToolRegistry()
+    if oversized == "tools":
+        tool = _EchoTool()
+        tool.description = material
+        registry.register(tool)
+
+    await AgentLoop(provider, registry, EventBus()).run(context)
+
+    chat.assert_not_called()
+    assert context.reason == "context_budget_exceeded"
+    assert context.messages == [{"role": "user", "content": context.goal}]
+
+
 @pytest.mark.parametrize("cancelled", [False, True])
 async def test_failed_step_still_publishes_finished(cancelled: bool) -> None:
     error = asyncio.CancelledError() if cancelled else RuntimeError("api error")

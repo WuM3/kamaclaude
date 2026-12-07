@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sqlite3
 import subprocess
@@ -344,6 +345,15 @@ async def test_auto_compact_crash_keeps_context_and_work_budget(
         sid = (await client.send_command("session.create", {"project_dir": str(project)}))[
             "session_id"
         ]
+        # The current request and its tool results must survive compaction unchanged.
+        with sqlite3.connect(tmp_path / "db.sqlite3") as database:
+            database.executemany(
+                "INSERT INTO messages(session_id,channel,seq,role,content,ts) VALUES(?,?,?,?,?,?)",
+                [
+                    (sid, sid, 1, "user", json.dumps("Earlier task " * 100), "t"),
+                    (sid, sid, 2, "assistant", json.dumps("Earlier answer"), "t"),
+                ],
+            )
         turn = asyncio.create_task(
             client.send_command("session.send_message", {"session_id": sid, "content": "compact"})
         )
@@ -357,6 +367,7 @@ async def test_auto_compact_crash_keeps_context_and_work_budget(
         assert (await client.send_command("run.resume", {"run_id": rid}))["status"] == "success"
         history = await client.send_command("session.get_history", {"session_id": sid})
         assert ("SUMMARY" in str(history["messages"])) == (fault == "compacted")
+        assert {"role": "user", "content": "compact"} in history["messages"]
         assert (await client.send_command("run.list", {"session_id": sid}))["runs"][0]["step"] == 2
     finally:
         stop(proc)

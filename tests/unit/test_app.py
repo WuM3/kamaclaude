@@ -47,7 +47,10 @@ async def test_run_registers_ping_and_stops_on_cancellation(
         with pytest.raises(asyncio.CancelledError):
             await task
 
-    assert server.register.call_count == 14
+    assert server.register.call_count == 17
+    server.register.assert_any_call("memory.set", app._memory_set_handler)
+    server.register.assert_any_call("memory.list", app._memory_list_handler)
+    server.register.assert_any_call("memory.forget", app._memory_forget_handler)
     server.register.assert_any_call("run.resume", app._run_resume_handler)
     server.register.assert_any_call("session.list", app._session_list_handler)
     server.register.assert_any_call("core.ping", app._ping_handler)

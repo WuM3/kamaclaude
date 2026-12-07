@@ -6,6 +6,8 @@ from typing import ClassVar
 
 from pydantic import BaseModel
 
+RETIRED_NOTE_TOOL = "note_save"
+
 
 @dataclass
 class ToolResult:
@@ -21,7 +23,7 @@ class BaseTool(ABC):
     description: str
     input_schema: dict[str, object]
     params_model: ClassVar[type[BaseModel] | None] = None
-    # 只有重复执行不会增加副作用的工具才设为 True；Bash、追加笔记、创建任务默认不重试。
+    # 只有重复执行不会增加副作用的工具才设为 True；Bash 和创建任务默认不重试。
     # 错误类型表示“为什么失败”，这个声明表示“失败后能不能放心再做一次”。
     retry_safe: ClassVar[bool] = False
     # Crash recovery is stricter than ordinary retry: overwriting a file is still a side effect.

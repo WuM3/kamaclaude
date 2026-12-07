@@ -10,10 +10,14 @@ import pytest
 
 from kama_claude.core.bus.envelope import HandlerError
 from kama_claude.core.bus.events import LlmTokenEvent
+from kama_claude.core.compact.budget import estimate_request_tokens
+from kama_claude.core.compact.compactor import Compactor
 from kama_claude.core.config import KamaConfig
 from kama_claude.core.context import ExecutionContext
 from kama_claude.core.events.bus import EventBus
 from kama_claude.core.llm.types import LlmResponse, ToolCallBlock
+from kama_claude.core.loop import AgentLoop
+from kama_claude.core.memory.project import ProjectMemoryStore, project_id
 from kama_claude.core.persistence.database import (
     Database,
     OwnershipError,
@@ -27,6 +31,7 @@ from kama_claude.core.session.manager import SessionManager
 from kama_claude.core.session.model import Session
 from kama_claude.core.session.store import SessionStore
 from kama_claude.core.tools.base import ToolResult
+from kama_claude.core.tools.registry import ToolRegistry
 
 
 class FinalProvider:
@@ -102,6 +107,189 @@ async def test_sqlite_session_restart_and_request_identity(tmp_path: Path) -> No
         ]
         await manager.send_message(session.id, "继续", request_id="req-2")
         assert len(await manager.get_history(session.id)) == 4
+    finally:
+        store.db.close()
+
+
+async def test_schema_v1_migration_preserves_interrupted_run(tmp_path: Path) -> None:
+    path = tmp_path / "state.sqlite3"
+    root = tmp_path / "sessions"
+    original = SessionStore(root, database=path)
+    assert original.db
+    try:
+        await original.db.start_instance()
+        session, journal, _ = await seed_run(original)
+    finally:
+        original.db.close()
+
+    # The remaining tables and the checkpoint below match the v1 database format.
+    with sqlite3.connect(path) as conn:
+        checkpoint = journal.state
+        checkpoint["context"].pop("project_memory")
+        checkpoint["context"]["session_notes"] = "来自旧版本的便笺"
+        conn.execute("UPDATE runs SET checkpoint=? WHERE id='r1'", (json.dumps(checkpoint),))
+        conn.execute("DROP TABLE memory_run_actions")
+        conn.execute("DROP TABLE project_memories")
+        conn.execute("PRAGMA user_version=1")
+
+    upgraded = SessionStore(root, database=path)
+    assert upgraded.db
+    try:
+        assert upgraded.db.call(lambda conn: conn.execute("PRAGMA user_version").fetchone()[0]) == 3
+        await upgraded.db.start_instance()
+        provider = FinalProvider()
+        manager = make_manager(upgraded, provider)
+        assert (await manager.resume("r1"))["status"] == "success"
+        assert provider.calls[0] == ([{"role": "user", "content": "完成任务"}], 1)
+        memories = ProjectMemoryStore(upgraded.db)
+        await memories.save(Path(session.project_dir), "runner", "测试入口", session.id)
+    finally:
+        upgraded.db.close()
+
+    reopened = Database(path)
+    try:
+        entries = await ProjectMemoryStore(reopened).entries(Path(session.project_dir))
+        assert [entry.content for entry in entries] == ["测试入口"]
+    finally:
+        reopened.close()
+
+
+async def test_schema_v2_migration_marks_existing_memory_as_manually_saved(tmp_path: Path) -> None:
+    path = tmp_path / "state.sqlite3"
+    Database(path).close()
+    scope = project_id(tmp_path)
+    with sqlite3.connect(path) as conn:
+        conn.executescript("""
+            DROP TABLE memory_run_actions;
+            DROP TABLE project_memories;
+            CREATE TABLE project_memories (
+                project_id TEXT NOT NULL, key TEXT NOT NULL, content TEXT NOT NULL,
+                source_session_id TEXT NOT NULL, updated_at TEXT NOT NULL,
+                PRIMARY KEY (project_id, key)
+            );
+            PRAGMA user_version=2;
+        """)
+        conn.execute(
+            "INSERT INTO project_memories VALUES(?,?,?,?,?)",
+            (scope, "test_command", "pytest tests/unit", "sess-old", "2026-01-01"),
+        )
+    database = Database(path)
+    try:
+        entry, = await ProjectMemoryStore(database).entries(tmp_path)
+        assert entry.content == "pytest tests/unit" and entry.source_session_id == "sess-old"
+        assert entry.updated_at == "2026-01-01"
+        assert entry.write_method == "manual" and entry.source_run_id is None
+    finally:
+        database.close()
+
+
+@pytest.mark.parametrize("state", ["prepared", "executing", "unknown", "completed"])
+async def test_retired_note_save_can_resume_old_run_without_rewriting_notes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str,
+) -> None:
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    path = tmp_path / "state.sqlite3"
+    root = tmp_path / "sessions"
+    original = SessionStore(root, database=path)
+    assert original.db
+    call = ToolCallBlock("old-note", "note_save", {"content": "不应追加"})
+    try:
+        await original.db.start_instance()
+        session, journal, context = await seed_run(original, tools=[call])
+        session.project_dir = str(tmp_path)
+        original.write_meta(session)
+        await journal.initialize(context, {
+            "goal": "完成任务", "tool_names": ["note_save"], "skill_name": "summarize",
+        })
+        await journal.previous(call, safe=False)
+        if state in ("executing", "unknown"):
+            await journal.executing(call)
+        if state == "unknown":
+            await journal.unknown(call)
+        elif state == "completed":
+            result = ToolResult("saved")
+            context.add_tool_result(call.id, result.content)
+            await journal.save(
+                context, "tools", response=journal.state["response"],
+                tool_index=1, completed_tool=(call, result),
+            )
+        legacy = journal.state
+        legacy["context"]["session_notes"] = "旧便笺只留档"
+        legacy["context"]["system_prompt_override"] = "Call note_save to write the summary."
+        original.db.call(lambda conn: conn.execute(
+            "UPDATE runs SET checkpoint=? WHERE id='r1'", (json.dumps(legacy),),
+        ))
+        notes = original.session_dir(session.id) / "notes.md"
+        notes.parent.mkdir(parents=True)
+        notes.write_text("旧便笺只留档", "utf-8")
+    finally:
+        original.db.close()
+
+    class Model:
+        async def chat(self, messages, tool_schemas, bus, run_id, *, step=0, system=None):
+            assert step == 2 and tool_schemas == []
+            assert "直接作为聊天回复" in system
+            assert "旧便笺只留档" not in system and "Call note_save" not in system
+            result = messages[-1]["content"][0]
+            assert result["tool_use_id"] == "old-note"
+            if state == "completed":
+                assert result["content"] == "saved" and not result.get("is_error")
+            else:
+                assert result["is_error"] and "已退役" in result["content"]
+            return LlmResponse("end_turn", text="恢复后给出摘要")
+
+    upgraded = SessionStore(root, database=path)
+    assert upgraded.db
+    try:
+        await upgraded.db.start_instance()
+        manager = make_manager(upgraded, Model())
+        assert (await manager.resume("r1"))["status"] == "success"
+        assert notes.read_text("utf-8") == "旧便笺只留档"
+        row = upgraded.db.get_run("r1")
+        assert row is not None and "session_notes" not in row["checkpoint"]["context"]
+        assert upgraded.read_messages(session.id)[-1]["content"][0]["text"] == "恢复后给出摘要"
+    finally:
+        upgraded.db.close()
+
+
+async def test_preflight_compaction_persists_in_same_model_step(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path / "sessions", database=tmp_path / "state.sqlite3")
+    assert store.db
+    try:
+        await store.db.start_instance()
+        session, journal, context = await seed_run(store)
+        latest = context.messages[0]
+        context.messages = [
+            {"role": "user", "content": "旧对话" * 350},
+            {"role": "assistant", "content": "已确认"},
+            latest,
+        ]
+        context.global_context = "固定背景" * 200
+
+        class BudgetProvider:
+            input_token_limit = 1_600
+            calls: list[str] = []
+
+            async def chat(self, messages, tool_schemas, bus, run_id, *, step=0, system=None):
+                self.calls.append(run_id)
+                assert estimate_request_tokens(
+                    messages, system=system, tools=tool_schemas,
+                ) <= self.input_token_limit
+                if run_id == "compact":
+                    return LlmResponse("end_turn", text="较早的对话已处理。")
+                assert step == 1 and journal.state["phase"] == "model"
+                assert journal.state["context"]["messages"][-1] == latest
+                return LlmResponse("end_turn", text="继续完成任务")
+
+        provider = BudgetProvider()
+        bus = EventBus()
+        compactor = Compactor(bus, tmp_path, session.id, persist=journal.save_compaction)
+        await AgentLoop(provider, ToolRegistry(journal=journal), bus, compactor=compactor).run(context)
+
+        assert provider.calls == ["compact", "r1"]
+        assert context.status == "success" and context.step == 1
+        assert store.db.call(lambda c: c.execute("SELECT COUNT(*) FROM summaries").fetchone()[0]) == 1
     finally:
         store.db.close()
 
@@ -361,6 +549,8 @@ async def test_manual_compact_transaction_failure_preserves_original_history(
         manager = make_manager(store)
         session = await manager.create("chat")
         store.append_message(session.id, "user", "long material " * 1000)
+        store.append_message(session.id, "assistant", "previous reply")
+        store.append_message(session.id, "user", "latest request")
         original = store.read_messages(session.id, truncate=False)
         manager._provider = FinalProvider()
         store.db.call(
@@ -377,10 +567,11 @@ async def test_manual_compact_transaction_failure_preserves_original_history(
         store.db.call(lambda c: c.execute("DROP TRIGGER fail_summary"))
         await manager.compact(session.id)
         assert store.read_messages(session.id)[0]["content"] == "完成"
+        assert store.read_messages(session.id)[-1]["content"] == "latest request"
         archived = store.db.call(
             lambda c: c.execute("SELECT COUNT(*) FROM messages WHERE active=0").fetchone()[0]
         )
-        assert archived == 1
+        assert archived == len(original)
     finally:
         store.db.close()
 

@@ -49,12 +49,12 @@ async def test_runner_layers_budget_and_auto_compaction(
         async def chat(self, messages, tool_schemas, bus, run_id, *, step=0, system=None):
             if run_id == "compact":
                 compact_calls.append(messages)
-                assert "关键结果 alpha" in str(messages) and "chars omitted" in str(messages)
+                assert "旧目标" in str(messages) and "关键结果 alpha" not in str(messages)
                 assert tool_schemas == []
                 return LlmResponse(
-                    stop_reason="end_turn", text="目标继续：已读文件，关键结果 alpha。"
+                    stop_reason="end_turn", text="旧任务已处理。"
                 )
-            assert "全局偏好" in system and "项目约定" in system and "会话笔记" in system
+            assert "全局偏好" in system and "项目约定" in system and "会话笔记" not in system
             assert "全局偏好" not in str(messages)
             if step == 1:
                 return LlmResponse(
@@ -65,7 +65,8 @@ async def test_runner_layers_budget_and_auto_compaction(
                     usage=UsageStats(input_tokens=180_000, output_tokens=10, context_pct=0.9),
                 )
             if threshold:
-                assert len(messages) == 2 and "关键结果 alpha" in str(messages)
+                assert len(messages) == 5 and "关键结果 alpha" in str(messages)
+                assert "请读取文件并继续" in messages[2]["content"]
             else:
                 result = messages[-1]["content"][0]["content"]
                 assert result.startswith(long_output[:40]) and "chars omitted" in result
@@ -83,7 +84,7 @@ async def test_runner_layers_budget_and_auto_compaction(
     bus.subscribe(collect)
     manager = SessionManager(store, lambda: AgentRunner(config, bus=bus, provider=Model()), bus)
     session = await manager.create("chat")
-    store.append_note(session.id, "会话笔记", "previous")
+    (store.session_dir(session.id) / "notes.md").write_text("会话笔记", "utf-8")
     store.append_message(session.id, "user", "旧目标" * 300)
     store.append_message(session.id, "assistant", "旧回复")
     await manager.send_message(session.id, "请读取文件并继续" + "背景" * 300)
@@ -172,7 +173,8 @@ async def test_tui_manual_compact_exact_match_backup_and_busy(
             )
             assert [{"role": r[0], "content": json.loads(r[1])} for r in archived] == original
             messages = store.read_messages(sid)
-            assert len(messages) == 2 and "已总结" in messages[0]["content"]
+            assert len(messages) == 4 and "已总结" in messages[0]["content"]
+            assert messages[-2:] == original[-2:]
             assert (
                 store.db.call(lambda c: c.execute("SELECT COUNT(*) FROM summaries").fetchone()[0])
                 == 1
@@ -203,6 +205,8 @@ async def test_quit_while_compacting_preserves_thread(
         manager = core._session_manager()
         manager._provider = WaitingSummary()
         manager._store.append_message(sid, "user", "需要保留的历史" * 500)
+        manager._store.append_message(sid, "assistant", "上次的回答")
+        manager._store.append_message(sid, "user", "这次的问题")
         original = manager._store.read_messages(sid, truncate=False)
         app.query_one("#prompt", ChatTextArea).text = "/compact"
         await pilot.press("enter")

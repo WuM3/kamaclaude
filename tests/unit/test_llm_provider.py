@@ -32,11 +32,12 @@ def _make_final(
     input_tokens: int = 100,
     output_tokens: int = 50,
     cache_read: int = 0,
+    cache_create: int = 0,
 ) -> MagicMock:
     msg = MagicMock()
     msg.stop_reason = stop_reason
     msg.content = content or []
-    msg.usage = _make_usage(input_tokens, output_tokens, cache_read)
+    msg.usage = _make_usage(input_tokens, output_tokens, cache_read, cache_create)
     return msg
 
 
@@ -72,8 +73,9 @@ def _make_provider(
     input_tokens: int = 100,
     output_tokens: int = 50,
     cache_read: int = 0,
+    cache_create: int = 0,
 ) -> tuple[AnthropicProvider, MagicMock]:
-    final = _make_final(stop_reason, content, input_tokens, output_tokens, cache_read)
+    final = _make_final(stop_reason, content, input_tokens, output_tokens, cache_read, cache_create)
     client = MagicMock()
     client.messages.stream.return_value = FakeStream(texts or [], final)
     return AnthropicProvider(model="test-model", client=client), client
@@ -129,14 +131,19 @@ async def test_token_events_published_per_chunk() -> None:
 # 功能：验证 llm.usage 事件中的 token 统计字段（input、output、cache_read）正确
 # 设计：向 FakeStream 注入固定 usage 值，断言三个字段精确匹配，因为这些字段是 S6 成本计算的数据源
 async def test_usage_event_published_after_stream() -> None:
-    provider, _ = _make_provider(input_tokens=200, output_tokens=75, cache_read=150)
-    _, events = await _chat(provider)
+    provider, _ = _make_provider(
+        input_tokens=145_000, output_tokens=75, cache_read=15_000, cache_create=5_000,
+    )
+    response, events = await _chat(provider)
     usage_events = [e for e in events if e.type == "llm.usage"]  # type: ignore[attr-defined]
     assert len(usage_events) == 1
     ue = usage_events[0]
-    assert ue.input_tokens == 200  # type: ignore[attr-defined]
+    assert ue.input_tokens == 145_000  # type: ignore[attr-defined]
     assert ue.output_tokens == 75  # type: ignore[attr-defined]
-    assert ue.cache_read_input_tokens == 150  # type: ignore[attr-defined]
+    assert ue.cache_read_input_tokens == 15_000  # type: ignore[attr-defined]
+    assert ue.cache_creation_input_tokens == 5_000  # type: ignore[attr-defined]
+    assert ue.context_pct == 0.825  # type: ignore[attr-defined]
+    assert response.usage is not None and response.usage.context_pct == 0.825
 
 
 # 功能：验证事件发布顺序为 model_selected → token（×N） → usage

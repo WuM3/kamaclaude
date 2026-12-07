@@ -223,7 +223,6 @@ class SessionManager:
                     )
                 )
                 # _runner_factory 保存的是 CoreApp._new_runner；此处加括号才创建本轮 Runner。
-                # store 仍是 Manager 持有的那个对象，Runner 和 note_save 将读写同一会话目录。
                 # Skill 解析：检测 "/" 前缀，展开为系统提示覆盖和工具白名单
                 goal = content
                 system_prompt_override: str | None = None
@@ -240,7 +239,7 @@ class SessionManager:
                         # 将模板的 $ARGUMENTS 换成任务原文；子 Agent 留给工具调用时创建。
                         goal = self._skill_loader.render_prompt(skill, arguments)
                         system_prompt_override = goal
-                        tool_whitelist = skill.allowed_tools or None
+                        tool_whitelist = skill.allowed_tools
                         skill_name = name
 
                 # 同一 Session 的下一条新输入也会新建 Runner，随后新建 Loop；历史从 Store 读回。
@@ -325,6 +324,10 @@ class SessionManager:
         async with lock:
             if session.status == "closed":
                 raise HandlerError(SESSION_CLOSED, "session already closed")
+            if session.status in ("interrupted", "paused"):
+                raise HandlerError(
+                    SESSION_RECOVERY_REQUIRED, "resume or abandon the interrupted Run first"
+                )
             from kama_claude.core.bus.commands import SessionCompactResult
             from kama_claude.core.compact.compactor import Compactor
 
@@ -352,18 +355,7 @@ class SessionManager:
             result = await compactor.compact_messages(messages, provider, focus=focus)
             if result is None:
                 raise HandlerError(-32021, "compaction failed or not beneficial")
-            # 把摘要设为数据库中下次要读取的消息；旧消息留作归档，不把旧历史再接到摘要后面。
-            await self._store.async_call(
-                "write_compacted",
-                sid,
-                [
-                    {"role": "user", "content": result.summary_text},
-                    {
-                        "role": "assistant",
-                        "content": "Understood, I'll continue from this summary.",
-                    },
-                ],
-            )
+            await self._store.async_call("write_compacted", sid, result.messages)
             session.updated_at = _now()
             await self._store.async_call("write_meta", session)
             await self._bus.publish(
@@ -377,7 +369,7 @@ class SessionManager:
             )
             return SessionCompactResult(
                 summary_tokens=result.summary_tokens,
-                saved_tokens=max(0, result.original_token_estimate - result.summary_tokens),
+                saved_tokens=result.saved_tokens,
             )
 
     # 读取指定 session 的完整 thread 历史

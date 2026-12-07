@@ -59,6 +59,7 @@ class _CapturingProvider:
     def __init__(self, response: LlmResponse) -> None:
         self.response = response
         self.messages: list[dict[str, object]] = []
+        self.tools: list[dict[str, object]] = []
         self.system: str | None = None
 
     # 捕获本次 LLM 调用的 messages 和 system prompt
@@ -73,6 +74,7 @@ class _CapturingProvider:
         system: str | None = None,
     ) -> LlmResponse:
         self.messages = [dict(m) for m in messages]
+        self.tools = tool_schemas
         self.system = system
         return self.response
 
@@ -287,9 +289,8 @@ async def test_injected_bus_receives_events(tmp_path: Path) -> None:
     assert "run.finished" in types
 
 
-# 功能：验证 session run 会从 thread.jsonl 预填 messages，并把 notes 注入 system prompt
-# 设计：用 CapturingProvider 截获 LLM 入参，不触发真实 API；同时断言 run 目录写到 session/runs 下
-async def test_session_history_and_notes_injected(tmp_path: Path) -> None:
+# 旧便笺保持可查，新的会话续行只预填消息历史。
+async def test_session_history_excludes_legacy_notes(tmp_path: Path) -> None:
     from kama_claude.core.session.model import Session
     from kama_claude.core.session.store import SessionStore
 
@@ -304,7 +305,8 @@ async def test_session_history_and_notes_injected(tmp_path: Path) -> None:
     )
     store.write_meta(session)
     store.append_message("sess-1", "user", "remember python")
-    store.append_note("sess-1", "Python 3.12", "run-old")
+    notes = store.session_dir("sess-1") / "notes.md"
+    notes.write_text("Python 3.12", "utf-8")
 
     provider = _CapturingProvider(LlmResponse(stop_reason="end_turn", text="done"))
     runner = AgentRunner(_config(), provider=provider, runs_dir=tmp_path / "runs")
@@ -313,64 +315,13 @@ async def test_session_history_and_notes_injected(tmp_path: Path) -> None:
 
     assert provider.messages == [{"role": "user", "content": "remember python"}]
     assert provider.system is not None
-    assert "Python 3.12" in provider.system
+    assert "Python 3.12" not in provider.system
+    assert all(tool["name"] != "note_save" for tool in provider.tools)
+    assert notes.read_text("utf-8") == "Python 3.12"
     assert "task_create" in provider.system
     assert "blocked_by" in provider.system
     assert (store.runs_dir("sess-1") / "run-new" / "events.jsonl").exists()
     assert not (tmp_path / "runs" / "run-new").exists()
-
-
-# 功能：验证 session run 中注册了 note_save，工具调用会写入 notes.md
-# 设计：mock provider 第一步请求 note_save、第二步 end_turn，覆盖 runner→registry→tool invocation 的完整路径
-async def test_session_registers_note_save_tool(tmp_path: Path) -> None:
-    from kama_claude.core.session.model import Session
-    from kama_claude.core.session.store import SessionStore
-
-    class _NoteProvider:
-        # 初始化调用计数器，用于返回两步响应
-        def __init__(self) -> None:
-            self.calls = 0
-
-        # 第一步请求 note_save，第二步返回 end_turn
-        async def chat(
-            self,
-            messages: list[dict[str, object]],
-            tool_schemas: list[dict[str, object]],
-            bus: EventBus,
-            run_id: str,
-            *,
-            step: int = 0,
-            system: str | None = None,
-        ) -> LlmResponse:
-            self.calls += 1
-            if self.calls == 1:
-                return LlmResponse(
-                    stop_reason="tool_use",
-                    tool_calls=[
-                        ToolCallBlock(
-                            id="note-1",
-                            name="note_save",
-                            input={"content": "Use Python 3.12"},
-                        )
-                    ],
-                )
-            return LlmResponse(stop_reason="end_turn", text="noted")
-
-    store = SessionStore(tmp_path / "sessions")
-    session = Session(
-        id="sess-1",
-        mode="chat",
-        status="active",
-        title="",
-        created_at="t",
-        updated_at="t",
-    )
-    store.append_message("sess-1", "user", "remember")
-
-    runner = AgentRunner(_config(max_steps=3), provider=_NoteProvider(), runs_dir=tmp_path)
-    await runner.run_and_capture("remember", run_id="run-1", session=session, store=store)
-
-    assert "Use Python 3.12" in store.read_notes("sess-1")
 
 
 # 在第二次模型请求仍挂起时检查磁盘，避免仅在 Run 结束后落盘也能通过。
@@ -407,8 +358,8 @@ async def test_session_messages_persist_before_next_model_request(tmp_path: Path
                 return LlmResponse(
                     stop_reason="tool_use",
                     tool_calls=[
-                        ToolCallBlock("n1", "note_save", {"content": "使用 Python 3.12"}),
-                        ToolCallBlock("n2", "note_save", {"content": "使用 PowerShell"}),
+                        ToolCallBlock("n1", "read_file", {"path": "sample.txt"}),
+                        ToolCallBlock("n2", "list_dir", {"path": "."}),
                     ],
                 )
             entered.set()
@@ -418,7 +369,8 @@ async def test_session_messages_persist_before_next_model_request(tmp_path: Path
     bus.subscribe(inspect)
     runner = AgentRunner(_config(), provider=IncrementalProvider(), bus=bus)
     manager = SessionManager(store, lambda: runner, bus)
-    session = await manager.create("chat")
+    (tmp_path / "sample.txt").write_text("文件内容", "utf-8")
+    session = await manager.create("chat", project_dir=str(tmp_path))
     task = asyncio.create_task(manager.send_message(session.id, "记住环境", run_id="r1"))
     try:
         await asyncio.wait_for(entered.wait(), 2)
@@ -428,7 +380,7 @@ async def test_session_messages_persist_before_next_model_request(tmp_path: Path
         assert len(messages[-1]["content"]) == 2
         assert len(tool_starts) == 2
         assert all(rows[-1]["content"][0]["type"] == "tool_use" for rows in tool_starts)
-        assert "Python 3.12" in store.read_notes(session.id)
+        assert messages[-1]["content"][0]["content"] == "文件内容"
     finally:
         release.set()
         await task
@@ -447,7 +399,7 @@ async def test_session_messages_persist_before_next_model_request(tmp_path: Path
 
 
 @pytest.mark.parametrize("mode", [None, "one_shot"])
-# 功能：验证单次运行包含 S7 子 Agent 工具，但不会暴露聊天会话的笔记工具。
+# 功能：验证单次运行包含 S7 子 Agent 工具。
 # 设计：在提供者边界检查真实 Runner 的工具集合，覆盖无会话和 one_shot 两种入口。
 async def test_one_shot_and_plain_run_include_subagent_tools(
     tmp_path: Path, mode: str | None
@@ -535,7 +487,7 @@ async def test_cancelled_tool_batch_is_persisted_and_next_turn_can_continue(
                 return LlmResponse(
                     stop_reason="tool_use",
                     tool_calls=[
-                        ToolCallBlock("saved", "note_save", {"content": "保留已保存的事实"}),
+                        ToolCallBlock("saved", "read_file", {"path": "sample.txt"}),
                         ToolCallBlock("waiting", "bash", {"command": "test-wait"}),
                     ],
                 )
@@ -543,14 +495,14 @@ async def test_cancelled_tool_batch_is_persisted_and_next_turn_can_continue(
                 {"role": "user", "content": "第一轮"},
                 {"role": "user", "content": "继续"},
             ]
-            assert "保留已保存的事实" in (system or "")
             return LlmResponse(stop_reason="end_turn", text="继续完成")
 
     monkeypatch.setattr(BashTool, "invoke", wait_tool)
     store = SessionStore(tmp_path)
     runner = AgentRunner(_config(), provider=InterruptedProvider())
     manager = SessionManager(store, lambda: runner, EventBus())
-    session = await manager.create("chat")
+    (tmp_path / "sample.txt").write_text("已确认的工具结果", "utf-8")
+    session = await manager.create("chat", project_dir=str(tmp_path))
     task = asyncio.create_task(manager.send_message(session.id, "第一轮", run_id="r1"))
     try:
         await asyncio.wait_for(entered.wait(), 2)
@@ -564,7 +516,7 @@ async def test_cancelled_tool_batch_is_persisted_and_next_turn_can_continue(
         for line in (store.session_dir(session.id) / "thread.jsonl").read_text("utf-8").splitlines()
     ]
     assert rows[-1]["content"] == [
-        {"type": "tool_result", "tool_use_id": "saved", "content": "saved"},
+        {"type": "tool_result", "tool_use_id": "saved", "content": "已确认的工具结果"},
     ]
     await manager.send_message(session.id, "继续", run_id="r2")
     assert len(store.read_messages(session.id)) == 3

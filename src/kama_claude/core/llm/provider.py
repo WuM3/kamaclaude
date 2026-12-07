@@ -14,6 +14,7 @@ from kama_claude.core.bus.events import (
     LlmTokenEvent,
     LlmUsageEvent,
 )
+from kama_claude.core.compact.budget import DEFAULT_CONTEXT_WINDOW, MAX_OUTPUT_TOKENS
 from kama_claude.core.events.bus import EventBus
 from kama_claude.core.llm.base import DEFAULT_SYSTEM_PROMPT
 from kama_claude.core.llm.types import LlmResponse, ToolCallBlock, UsageStats
@@ -32,7 +33,7 @@ log = logging.getLogger(__name__)
 
 # 返回指定模型的最大 context window token 数
 def _context_window(model: str) -> int:
-    return _MODEL_CONTEXT_WINDOWS.get(model, 200_000)
+    return _MODEL_CONTEXT_WINDOWS.get(model, DEFAULT_CONTEXT_WINDOW)
 
 
 _SYSTEM_PROMPT = DEFAULT_SYSTEM_PROMPT
@@ -56,6 +57,10 @@ class AnthropicProvider:
         else:
             self._client = client
         self._model = model
+
+    @property
+    def input_token_limit(self) -> int:
+        return _context_window(self._model) - MAX_OUTPUT_TOKENS
 
     # 流式调用 Anthropic API，逐 token 发布事件并返回 LlmResponse；网络中断时自动重试
     async def chat(
@@ -91,7 +96,7 @@ class AnthropicProvider:
         # Loop 传来本轮 messages 和拼好的 system 文字；这里把它们交给真实模型请求。
         kwargs: dict[str, object] = {
             "model": self._model,
-            "max_tokens": 8192,
+            "max_tokens": MAX_OUTPUT_TOKENS,
             "system": system_blocks,
             "messages": messages,
         }
@@ -146,8 +151,8 @@ class AnthropicProvider:
         usage = final_message.usage
         cache_read: int = getattr(usage, "cache_read_input_tokens", 0) or 0
         cache_create: int = getattr(usage, "cache_creation_input_tokens", 0) or 0
-        # 当前代码用输入 token 数除以窗口大小作为水位，Loop 用它判断是否自动 compact。
-        context_pct = min(1.0, max(0.0, usage.input_tokens / _context_window(self._model)))
+        total_input = usage.input_tokens + cache_read + cache_create
+        context_pct = min(1.0, max(0.0, total_input / _context_window(self._model)))
 
         await bus.publish(
             LlmUsageEvent(

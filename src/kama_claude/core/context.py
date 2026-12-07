@@ -10,7 +10,6 @@ class ExecutionContext:
     goal: str
     max_steps: int
     prefill_messages: list[dict[str, Any]] = field(default_factory=list)
-    session_notes: str = ""
     global_context: str = ""
     project_context: str = ""
     # 本次 Run 在内存里使用的消息；Loop 会先修改它，再通过 Journal 保存到数据库。
@@ -20,6 +19,7 @@ class ExecutionContext:
     reason: str | None = None
     result: str = ""
     system_prompt_override: str | None = None
+    project_memory: str = ""
 
     # 初始化消息历史，优先使用 session 完整回放内容
     def __post_init__(self) -> None:
@@ -29,20 +29,13 @@ class ExecutionContext:
         elif not self.messages:
             self.messages.append({"role": "user", "content": self.goal})
 
-    # 返回当前 run 的 system prompt，必要时注入 session notes
+    # 加载明确设定的全局与项目规则。
     def system_prompt(self, base: str) -> str:
-        # Runner 读入 notes.md、全局/项目 context.md 后，在这里拼成随模型请求发送的文字。
         parts = [self.system_prompt_override or base]
         if self.global_context.strip():
             parts.append("\n\n## Global Context\n" + self.global_context.strip())
         if self.project_context.strip():
             parts.append("\n\n## Project Context\n" + self.project_context.strip())
-        if self.session_notes.strip():
-            parts.append(
-                "\n\n## Session Notes\n"
-                + self.session_notes.strip()
-                + "\n\nRemember important durable facts by calling note_save."
-            )
         return "".join(parts)
 
     # 将 LLM 响应的 content blocks 追加为 assistant 消息

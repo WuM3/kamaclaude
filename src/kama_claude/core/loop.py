@@ -14,11 +14,18 @@ from kama_claude.core.bus.events import (
     StepFinishedEvent,
     StepStartedEvent,
 )
-from kama_claude.core.compact.budget import truncate_tool_results
+from kama_claude.core.compact.budget import (
+    ContextBudgetExceeded,
+    estimate_request_tokens,
+    input_token_limit,
+    truncate_tool_results,
+    user_prompt_positions,
+)
 from kama_claude.core.context import ExecutionContext
 from kama_claude.core.events.bus import EventBus
 from kama_claude.core.llm.base import DEFAULT_SYSTEM_PROMPT, LLMProvider
 from kama_claude.core.llm.types import LlmResponse, ToolCallBlock, UsageStats
+from kama_claude.core.memory.learning import learn_from_run
 from kama_claude.core.tools.invocation import invoke_tool
 from kama_claude.core.tools.registry import ToolRegistry
 
@@ -86,6 +93,95 @@ class AgentLoop:
             )
         return context.system_prompt(DEFAULT_SYSTEM_PROMPT) + notice
 
+    def _request_messages(
+        self,
+        context: ExecutionContext,
+        system: str,
+        tools: list[dict[str, object]],
+        limit: int,
+    ) -> tuple[list[dict[str, Any]], int]:
+        messages = truncate_tool_results(
+            context.messages, limit=self._tool_result_limit, keep=self._tool_result_keep,
+        )
+        if context.project_memory:
+            prompts = user_prompt_positions(messages)
+            if prompts:
+                # Attach references to the current request copy, leaving chat history and tool
+                # exchanges intact. The explicit user text remains the last text block.
+                message = messages[prompts[-1]]
+                content = message["content"]
+                original = (
+                    [{"type": "text", "text": content}] if isinstance(content, str) else content
+                )
+                message["content"] = [
+                    {"type": "text", "text": context.project_memory},
+                    *original,
+                ]
+        estimated = estimate_request_tokens(messages, system=system, tools=tools)
+        if estimated <= limit:
+            return messages, estimated
+        latest_exchange = max(
+            (i for i, message in enumerate(messages) if message.get("role") == "assistant"),
+            default=0,
+        )
+        messages = truncate_tool_results(
+            messages[:latest_exchange], limit=1_024, keep=512,
+        ) + messages[latest_exchange:]
+        return messages, estimate_request_tokens(messages, system=system, tools=tools)
+
+    async def _request_model(self, context: ExecutionContext) -> LlmResponse:
+        system = self._step_system(context)
+        #取出名称、说明、参数格式，交给模型
+        tools = self._registry.tool_schemas()
+        limit = input_token_limit(self._provider)
+        messages, estimated = self._request_messages(context, system, tools, limit)
+        if estimated > limit:
+            prompts = user_prompt_positions(context.messages)
+            required = [messages[prompts[-1]]] if prompts else []
+            can_shorten = estimate_request_tokens(required, system=system, tools=tools) <= limit
+            if (
+                can_shorten
+                and self._compactor is not None
+                and await self._compactor.compact(context, self._provider) is not None
+            ):
+                messages, estimated = self._request_messages(context, system, tools, limit)
+            if can_shorten and estimated > limit:
+                messages = truncate_tool_results(messages, limit=512, keep=256)
+                estimated = estimate_request_tokens(messages, system=system, tools=tools)
+        if estimated > limit:
+            raise ContextBudgetExceeded(
+                f"当前请求预计需要 {estimated} 个输入 token，超过 {limit} 的输入预算。"
+                "可以缩短单条输入或项目说明，或在聊天中先压缩旧历史。"
+            )
+        return await self._provider.chat(
+            messages=messages,
+            tool_schemas=tools,
+            bus=self._bus,
+            run_id=context.run_id,
+            step=context.step,
+            system=system,
+        )
+
+    async def _compact_after_tools(
+        self, context: ExecutionContext, response: LlmResponse,
+    ) -> None:
+        if (
+            not context.is_done()
+            and response.stop_reason == "tool_use"
+            and self._compactor is not None
+            and self._compact_threshold > 0
+            and response.usage is not None
+            and response.usage.context_pct >= self._compact_threshold
+        ):
+            await self._compactor.compact(context, self._provider)
+
+    async def _budget_failure(self, context: ExecutionContext, exc: ContextBudgetExceeded) -> None:
+        context.mark_failed("context_budget_exceeded")
+        context.result = str(exc)
+        await self._bus.publish(
+            LlmTokenEvent(run_id=context.run_id, token=context.result, ts=_now())
+        )
+
     async def _finalize_budget(self, context: ExecutionContext) -> None:
         # max_steps 仍限制正常工作轮数。确实用尽后最多多请求一次总结，禁止继续执行工具。
         # 保留 failed/exceeded_max_steps；有了阶段性文字，不等于原目标已经完成。
@@ -118,8 +214,15 @@ class AgentLoop:
                 ts=_now(),
             )
         )
+        system = (
+            context.system_prompt(DEFAULT_SYSTEM_PROMPT)
+            + "\n\nThe work budget is exhausted. Only summarize existing evidence; "
+            "do not request tools or claim that unfinished work succeeded."
+        )
         generated = False
         try:
+            if estimate_request_tokens(messages, system=system) > input_token_limit(self._provider):
+                raise ContextBudgetExceeded("stage summary exceeds the input budget")
             async with asyncio.timeout(self._finalize_timeout_s):
                 response = await self._provider.chat(
                     messages=messages,
@@ -127,9 +230,7 @@ class AgentLoop:
                     bus=self._bus,
                     run_id=context.run_id,
                     step=context.step,
-                    system=context.system_prompt(DEFAULT_SYSTEM_PROMPT)
-                    + "\n\nThe work budget is exhausted. Only summarize existing evidence; "
-                    "do not request tools or claim that unfinished work succeeded.",
+                    system=system,
                 )
             if response.text.strip() and not response.tool_calls:
                 text = response.text
@@ -151,9 +252,25 @@ class AgentLoop:
 
     # 驱动 plan→act→observe 循环直到上下文终止；CancelledError 向上传播
     async def run(self, context: ExecutionContext) -> None:
-        if self._registry.journal is not None:
+        journal = self._registry.journal
+        if journal is not None:
             # 正常 Core 的新任务也走这里，执行时先存好进度，意外退出后才有内容可恢复。
             await self._run_durable(context)
+            if context.status == "success":
+                notices = await learn_from_run(journal, self._provider)
+                if notices:
+                    text = "\n\n" + "\n".join(notices)
+                    context.result += text
+                    last = context.messages[-1]
+                    if last["role"] != "assistant":
+                        context.add_assistant_message([{"type": "text", "text": text.lstrip()}])
+                    elif isinstance(last["content"], list):
+                        last["content"].append({"type": "text", "text": text})
+                    else:
+                        last["content"] += text
+                    await self._bus.publish(
+                        LlmTokenEvent(run_id=context.run_id, token=text, ts=_now())
+                    )
             # 二选一，不能接着再跑下面保留的无 Journal 循环。
             return
         # Runner 传父 Context，SpawnAgentTool._run_child 传子 Context；同一个方法可运行不同对象。
@@ -167,21 +284,10 @@ class AgentLoop:
             try:
                 # 等模型返回完整响应；等待网络时，事件循环仍可处理其他任务。
                 try:
-                    # _provider 来自 Runner：默认是真实 AnthropicProvider，启用 Trace 时
-                    # 外层是 TracingProvider，它再调用内部的真实 Provider。接口名不等于实现名。
-                    response = await self._provider.chat(
-                        messages=truncate_tool_results(
-                            context.messages,
-                            limit=self._tool_result_limit,
-                            keep=self._tool_result_keep,
-                        ),
-                        # 发给模型的是工具的名字、说明和参数格式，Python 工具对象留在 Core。
-                        tool_schemas=self._registry.tool_schemas(),
-                        bus=self._bus,
-                        run_id=context.run_id,
-                        step=context.step,
-                        system=self._step_system(context),
-                    )
+                    response = await self._request_model(context)
+                except ContextBudgetExceeded as exc:
+                    await self._budget_failure(context, exc)
+                    break
                 except Exception as exc:
                     logger.error("LLM request failed: %s", exc)
                     context.mark_failed("llm_error")
@@ -253,15 +359,7 @@ class AgentLoop:
                     await self._finalize_budget(context)
 
                 # 全部工具结果已经追加并落盘之后，才可用摘要替换本轮内存历史。
-                if (
-                    not context.is_done()
-                    and response.stop_reason == "tool_use"
-                    and self._compactor is not None
-                    and self._compact_threshold > 0
-                    and response.usage is not None
-                    and response.usage.context_pct >= self._compact_threshold
-                ):
-                    await self._compactor.compact(context, self._provider)
+                await self._compact_after_tools(context, response)
             except asyncio.CancelledError:
                 context.mark_failed("cancelled")
                 raise
@@ -311,18 +409,10 @@ class AgentLoop:
                     )
                 else:
                     try:
-                        response = await self._provider.chat(
-                            messages=truncate_tool_results(
-                                context.messages,
-                                limit=self._tool_result_limit,
-                                keep=self._tool_result_keep,
-                            ),
-                            tool_schemas=self._registry.tool_schemas(),
-                            bus=self._bus,
-                            run_id=context.run_id,
-                            step=context.step,
-                            system=self._step_system(context),
-                        )
+                        response = await self._request_model(context)
+                    except ContextBudgetExceeded as exc:
+                        await self._budget_failure(context, exc)
+                        return
                     except Exception as exc:
                         from kama_claude.core.persistence.database import StorageError
 
@@ -386,17 +476,7 @@ class AgentLoop:
                     await self._finalize_budget(context)
 
                 await journal.save(context, "ready")
-                # 工具批次完整后才压缩；Compactor 经 Runner 传入的回调保存 compacted 恢复点。
-                # 自动阈值默认 0，表示关闭；开启后还须满足任务未结束、tool_use、有 usage 且到阈值。
-                if (
-                    not context.is_done()
-                    and response.stop_reason == "tool_use"
-                    and self._compactor is not None
-                    and self._compact_threshold > 0
-                    and response.usage is not None
-                    and response.usage.context_pct >= self._compact_threshold
-                ):
-                    await self._compactor.compact(context, self._provider)
+                await self._compact_after_tools(context, response)
             finally:
                 await self._bus.publish(
                     StepFinishedEvent(

@@ -19,7 +19,7 @@ from kama_claude.core.events.bus import EventBus
 from kama_claude.core.llm.types import ToolCallBlock
 from kama_claude.core.persistence.database import RecoveryRequired, StorageError
 from kama_claude.core.runtime import invocation_id
-from kama_claude.core.tools.base import ToolResult
+from kama_claude.core.tools.base import RETIRED_NOTE_TOOL, ToolResult
 from kama_claude.core.tools.errors import RateLimitedError
 from kama_claude.core.tools.registry import ToolCallConflictError, ToolRegistry
 
@@ -155,6 +155,12 @@ async def _invoke_tool(
     # 从注册表取回实际工具对象，例如 TaskCreateTool 内部持有本轮 TaskManager。
     # S7 例：tool_call.name="spawn_agent"，这里得到 Runner 保存的 SpawnAgentTool，还没创建子任务。
     tool = registry.get(tool_call.name)
+    if tool_call.name == RETIRED_NOTE_TOOL:
+        return await _fail(
+            bus, run_id, tool_call, "runtime_error",
+            "note_save 已退役。请在聊天回复中保留本轮需要继续使用的信息。",
+            elapsed(),
+        )
     if tool is None:
         return await _fail(
             bus,

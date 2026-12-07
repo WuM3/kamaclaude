@@ -83,12 +83,12 @@ def test_read_messages_trims_orphan_tool_use_tail(tmp_path: Path) -> None:
     assert store.read_messages("sess-1") == [{"role": "user", "content": "hello"}]
 
 
-# 功能：验证 notes.md 不存在时读为空，追加笔记后能读到内容和 run_id
-# 设计：先读空状态再追加，覆盖 chat 第一轮前和 note_save 调用后的两个关键状态
-def test_notes_read_and_append(tmp_path: Path) -> None:
+def test_read_legacy_notes(tmp_path: Path) -> None:
     store = SessionStore(tmp_path)
     assert store.read_notes("sess-1") == ""
-    store.append_note("sess-1", "Python 3.12", "run-1")
+    directory = store.session_dir("sess-1")
+    directory.mkdir()
+    (directory / "notes.md").write_text("## Note (t, run-1)\nPython 3.12\n", "utf-8")
     notes = store.read_notes("sess-1")
     assert "Python 3.12" in notes
     assert "run-1" in notes

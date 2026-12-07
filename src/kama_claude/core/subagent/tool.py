@@ -530,7 +530,7 @@ class SpawnAgentTool(BaseTool):
                 self._session_id,
                 tool_result_limit=self._compaction.tool_result_limit,
                 tool_result_keep=self._compaction.tool_result_keep,
-                persist=lambda ctx: journal.save(ctx, "compacted"),
+                persist=journal.save_compaction,
             ),
             compact_threshold=self._compaction.auto_threshold,
             tool_result_limit=self._compaction.tool_result_limit,

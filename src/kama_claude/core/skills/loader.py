@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from kama_claude.core.runtime import project_path
@@ -12,7 +12,7 @@ class Skill:
     name: str
     description: str
     system_prompt_template: str
-    allowed_tools: list[str] = field(default_factory=list)
+    allowed_tools: list[str] | None = None
 
 
 _FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n", re.DOTALL)
@@ -28,7 +28,7 @@ def _parse_skill_file(path: Path) -> Skill:
     text = path.read_text(encoding="utf-8-sig")
     name = path.parent.name if path.name == "SKILL.md" else path.stem
     description = ""
-    allowed_tools: list[str] = []
+    allowed_tools: list[str] | None = None
     body = text
 
     m = _FRONTMATTER_RE.match(text)
@@ -63,6 +63,7 @@ def _parse_skill_file(path: Path) -> Skill:
                     description = val
             elif stripped.startswith("allowed_tools:"):
                 in_tools = True
+                allowed_tools = []
                 value = stripped[len("allowed_tools:") :].strip()
                 if value:
                     if not value.startswith("[") or not value.endswith("]"):
@@ -70,11 +71,13 @@ def _parse_skill_file(path: Path) -> Skill:
                     allowed_tools.extend(
                         tool.strip().strip("\"'") for tool in value[1:-1].split(",") if tool.strip()
                     )
-            elif in_tools and stripped.startswith("- "):
+            elif in_tools and allowed_tools is not None and stripped.startswith("- "):
                 allowed_tools.append(stripped[2:].strip().strip("\"'"))
             i += 1
 
-    if not all(re.fullmatch(r"[\w.-]+", tool) for tool in allowed_tools):
+    if allowed_tools is not None and not all(
+        re.fullmatch(r"[\w.-]+", tool) for tool in allowed_tools
+    ):
         raise ValueError("allowed_tools contains an invalid tool name")
 
     return Skill(

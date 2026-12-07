@@ -212,7 +212,7 @@ async def test_orchestrate_runs_three_isolated_roles_over_ipc(
                     return LlmResponse(stop_reason="end_turn", text=f"{role} 完成")
             parent_runs.add(run_id)
             assert "S7 工作流目标" in system and "$ARGUMENTS" not in system
-            assert "PARENT_PROJECT_CONTEXT" in system and "PARENT_NOTE" in system
+            assert "PARENT_PROJECT_CONTEXT" in system and "PARENT_NOTE" not in system
             assert {tool["name"] for tool in tool_schemas} == {
                 "spawn_agent", "agent_result", "task_create", "task_update", "task_list",
             }
@@ -244,7 +244,9 @@ async def test_orchestrate_runs_three_isolated_roles_over_ipc(
         created = await client.send_command("session.create", {"mode": "chat"})
         sid = created["session_id"]
         store = core._session_manager()._store
-        store.append_note(sid, "PARENT_NOTE", "setup")
+        directory = store.session_dir(sid)
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "notes.md").write_text("PARENT_NOTE", "utf-8")
         result = await asyncio.wait_for(client.send_command("session.send_message", {
             "session_id": sid, "content": "/orchestrate S7 工作流目标",
         }), 10)
