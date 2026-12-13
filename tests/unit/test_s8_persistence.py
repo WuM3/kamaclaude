@@ -183,6 +183,43 @@ async def test_schema_v2_migration_marks_existing_memory_as_manually_saved(tmp_p
         database.close()
 
 
+async def test_project_memory_routes_verification_without_injecting_unrelated_commands(
+    tmp_path: Path,
+) -> None:
+    database = Database(tmp_path / "state.sqlite3")
+    project = tmp_path / "project"
+    project.mkdir()
+    memory = ProjectMemoryStore(database)
+    test_command = "python -m pytest tests/unit -q"
+    lint_command = "python -m ruff check ."
+    try:
+        await memory.save(project, "test_command", test_command, "sess-test")
+        await memory.save(project, "lint_command", lint_command, "sess-lint")
+
+        for query in (
+            "发布前确认一下这个补丁，终端里输入什么？",
+            "What should I run to check these changes before shipping?",
+            "之前约定的 pytest 怎么调用？",
+            "修好后按本仓库的既定流程跑回归验证。",
+            "Run this repository's standard regression checks after the fix.",
+        ):
+            reference = await memory.reference(project, query)
+            assert test_command in reference
+            assert lint_command not in reference
+
+        reference = await memory.reference(
+            project, "验证这次代码改动，应该执行哪条静态检查命令？",
+        )
+        assert lint_command in reference
+        assert test_command not in reference
+        assert await memory.reference(project, "用 Python 解析本地 JSON。") == ""
+        assert await memory.reference(project, "检查 CSV 列名，该运行哪条命令？") == ""
+        assert await memory.reference(project, "按项目的标准整理提交说明。") == ""
+        assert await memory.reference(tmp_path / "other", "验收改动时该敲哪一行？") == ""
+    finally:
+        database.close()
+
+
 @pytest.mark.parametrize("state", ["prepared", "executing", "unknown", "completed"])
 async def test_retired_note_save_can_resume_old_run_without_rewriting_notes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str,

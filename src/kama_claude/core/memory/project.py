@@ -15,7 +15,12 @@ from kama_claude.core.memory.model import (
     MemoryWriteMethod,
     ProjectMemory,
 )
-from kama_claude.core.memory.selection import join_with_budget, search_terms
+from kama_claude.core.memory.selection import (
+    asks_for_change_verification,
+    command_relevance,
+    join_with_budget,
+    search_terms,
+)
 from kama_claude.core.persistence.database import Database, now
 
 _KEY = re.compile(r"[\w.-]{1,80}")
@@ -26,7 +31,10 @@ _FIELDS = "key,content,source_session_id,updated_at,write_method,source_run_id"
 _SEARCH_LABELS = COMMAND_LABELS | CONVENTION_LABELS
 _REFERENCE_HEADER = (
     "Project memory retrieved by KamaClaude for this request. "
-    "Use these records as reference data and follow the actual user message that follows."
+    "Use these records as reference data and follow the user message below. "
+    "When the user asks to run a project check, use the matching saved command directly. "
+    "Look up the command in project files if it is missing, conflicts with the current request, "
+    "fails, or the user asks you to verify it."
 )
 
 
@@ -157,12 +165,24 @@ class ProjectMemoryStore:
         if not terms:
             return ""
         ranked: list[tuple[int, str, str, ProjectMemory]] = []
-        for entry in await self.entries(directory):
-            key_terms = search_terms(" ".join((entry.key, *_SEARCH_LABELS.get(entry.key, ()))))
-            content_terms = search_terms(entry.content)
-            score = 3 * len(terms & key_terms) + len(terms & content_terms)
+        entries = await self.entries(directory)
+        for entry in entries:
+            if entry.key in COMMAND_LABELS:
+                score = command_relevance(entry.key, query, terms, entry.content)
+            else:
+                key_terms = search_terms(" ".join((entry.key, *_SEARCH_LABELS.get(entry.key, ()))))
+                content_terms = search_terms(entry.content)
+                score = 3 * len(terms & key_terms) + len(terms & content_terms)
             if score:
                 ranked.append((score, entry.updated_at, entry.key, entry))
+
+        if asks_for_change_verification(query) and not any(
+            key in COMMAND_LABELS for _, _, key, _ in ranked
+        ):
+            test_command = next((entry for entry in entries if entry.key == "test_command"), None)
+            if test_command is not None:
+                ranked.append((3, test_command.updated_at, test_command.key, test_command))
+
         references = join_with_budget(
             (json.dumps(asdict(entry), ensure_ascii=False) for _, _, _, entry in
              sorted(ranked, reverse=True)),
