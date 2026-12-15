@@ -43,6 +43,7 @@ class SubagentConfig:
 class LlmConfig:
     default_model: str = _DEFAULT_MODEL
     router: str = "static"  # "static" | "rule_based" (S4) | "cost_budget" (S6)
+    memory_intent_fallback: bool = True
 
 
 @dataclass
@@ -227,7 +228,7 @@ def _apply_toml(config: KamaConfig, data: dict[str, Any]) -> None:
         llm = data["llm"]
         if not isinstance(llm, dict):
             raise SystemExit("Config error: [llm] must be a table")
-        unknown_llm: set[str] = set(llm.keys()) - {"default_model", "router"}
+        unknown_llm = set(llm) - {"default_model", "router", "memory_intent_fallback"}
         if unknown_llm:
             raise SystemExit(f"Unknown [llm] keys: {', '.join(sorted(unknown_llm))}")
         if "default_model" in llm:
@@ -240,6 +241,11 @@ def _apply_toml(config: KamaConfig, data: dict[str, Any]) -> None:
             if not isinstance(val, str):
                 raise SystemExit("Config error: llm.router must be a string")
             config.llm.router = val
+        if "memory_intent_fallback" in llm:
+            val = llm["memory_intent_fallback"]
+            if not isinstance(val, bool):
+                raise SystemExit("Config error: llm.memory_intent_fallback must be a boolean")
+            config.llm.memory_intent_fallback = val
 
     if "trace" in data:
         trace = data["trace"]
@@ -448,6 +454,12 @@ def _apply_env(config: KamaConfig) -> None:
     default_model = os.environ.get("KAMA_LLM_DEFAULT_MODEL")
     if default_model is not None:
         config.llm.default_model = default_model
+
+    fallback = os.environ.get("KAMA_MEMORY_INTENT_FALLBACK")
+    if fallback is not None:
+        if fallback.lower() not in {"1", "0", "true", "false", "yes", "no"}:
+            raise SystemExit("Config error: KAMA_MEMORY_INTENT_FALLBACK must be a boolean")
+        config.llm.memory_intent_fallback = fallback.lower() in {"1", "true", "yes"}
 
     trace_enabled = os.environ.get("KAMA_TRACE_ENABLED")
     if trace_enabled is not None:

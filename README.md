@@ -2,7 +2,7 @@
 
 实现核对日期：2026-11-12；文档整理日期：2026-11-14。当前分支：`stage/s8`，从 `study` 的 `38156ce` 创建。
 
-**S8 功能已接入当前分支。** 在 S0～S7 基线上补齐了多会话、SQLite、执行恢复和 Windows 进程管理。完整流程和操作命令见 [S8 学习指南](docs/S8-学习指南.md)，调用关系和多轮追问见 [S8 问答回顾](docs/S8-问答回顾.md)。文档整理没有发起真实模型请求。
+**S8 功能已接入当前分支。** 在 S0～S7 基线上补齐了多会话、SQLite、执行恢复和 Windows 进程管理。完整流程和操作命令见 [S8 学习指南](docs/archive/S8-学习指南.md)，调用关系和多轮追问见 [S8 问答回顾](docs/archive/S8-问答回顾.md)。文档整理没有发起真实模型请求。
 
 ## S8 要解决什么
 
@@ -29,7 +29,7 @@ S8 在这些基础上补齐以下能力：
 
 ## 当前程序怎样运行
 
-以下命令对应当前 S8 源码。详细操作见 [S8 学习指南的实际运行部分](docs/S8-学习指南.md#run)。
+以下命令对应当前 S8 源码。详细操作见 [S8 学习指南的实际运行部分](docs/archive/S8-学习指南.md#run)。
 
 项目声明支持 Python 3.11 及以上。下面使用项目已有的 `.venv`，每个新 PowerShell 终端都要分别激活。先在项目 `.env` 中配置有效的 `ANTHROPIC_API_KEY`；需要选择模型时使用 `KAMA_LLM_DEFAULT_MODEL`。不要把密钥提交到 Git。
 
@@ -107,7 +107,7 @@ kama resume <run_id> --decision replay --tool-use-id <tool_use_id>
 4. 本地读取完成后，ToolResult 返回 Loop，作为工具结果加入消息。若同一响应包含多个工具，Loop 按源码顺序处理，再把结果交给下一次模型调用。
 5. 每个工具结果、有效上下文、批次游标及完成事件在一个 SQLite 事务中提交。模型得到这些结果后继续回答；Run 和会话各自完成收尾，再通知 TUI 可以输入。
 
-完整模型响应先提交，随后才执行工具。重启时从这些交接处的恢复点重建新的执行协程，继续原 Run ID 和步骤计数。JSONL 事件文件用于观察；有效上下文和执行进度以 SQLite 为准。具体路径见 [S8 学习指南](docs/S8-学习指南.md)。
+完整模型响应先提交，随后才执行工具。重启时从这些交接处的恢复点重建新的执行协程，继续原 Run ID 和步骤计数。JSONL 事件文件用于观察；有效上下文和执行进度以 SQLite 为准。具体路径见 [S8 学习指南](docs/archive/S8-学习指南.md)。
 
 ## S8 实施顺序
 
@@ -138,13 +138,13 @@ Skill、角色、前后台子 Agent、MCP stdio 和自定义裸 TCP 支持继续
 
 ## 文档导航
 
-- [S8 学习指南](docs/S8-学习指南.md)：按执行顺序串起 SQLite、Loop、Worker 与恢复，包含启动、会话和迁移命令。
-- [S8 问答回顾](docs/S8-问答回顾.md)：合并重复追问，解释收发时机、Loop、消息压缩、恢复和 Worker。
-- [S7 Skills / Subagents / MCP](docs/S7-Skills-Subagents.md)：现有角色、子任务和外部工具的设计资料。
-- [S7 问答回顾](docs/S7-问答回顾.md)：源码阅读中的关键交接与排查说明。
-- [S6 上下文压缩](docs/S6-Compact.md)：现有 context、截断和 compact 机制。
-- [S5 工具安全](docs/S5-Tool-Safety.md)：参数校验、审批、超时和重试机制。
-- [S4 学习指南](docs/S4-学习指南.md)：会话与多轮聊天的现有执行路径。
+- [S8 学习指南](docs/archive/S8-学习指南.md)：按执行顺序串起 SQLite、Loop、Worker 与恢复，包含启动、会话和迁移命令。
+- [S8 问答回顾](docs/archive/S8-问答回顾.md)：合并重复追问，解释收发时机、Loop、消息压缩、恢复和 Worker。
+- [S7 Skills / Subagents / MCP](docs/archive/S7-Skills-Subagents.md)：现有角色、子任务和外部工具的设计资料。
+- [S7 问答回顾](docs/archive/S7-问答回顾.md)：源码阅读中的关键交接与排查说明。
+- [S6 上下文压缩](docs/archive/S6-Compact.md)：现有 context、截断和 compact 机制。
+- [S5 工具安全](docs/archive/S5-Tool-Safety.md)：参数校验、审批、超时和重试机制。
+- [S4 学习指南](docs/archive/S4-学习指南.md)：会话与多轮聊天的现有执行路径。
 - [WIRE_PROTOCOL.md](WIRE_PROTOCOL.md)：当前 Core 与客户端的通信协议。
 - [分支学习讲解规范](分支学习讲解规范.md)：本项目的源码核实和讲解约定。
 

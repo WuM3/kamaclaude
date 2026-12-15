@@ -74,3 +74,25 @@ def test_project_overrides_builtin(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert profile is not None
     assert profile.description == "local planner"
     assert "list_dir" in profile.allowed_tools
+
+
+def test_discovery_respects_priority_and_invalid_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loader = AgentProfileLoader()
+    local, shared, builtin = (tmp_path / folder for folder in ("local", "global", "builtin"))
+    for directory in (local, shared, builtin):
+        directory.mkdir()
+    monkeypatch.setattr(loader, "_directories", lambda: (local, shared, builtin))
+    for folder, name, label in [
+        (builtin, "reviewer", "default"), (shared, "reviewer", "global"),
+        (shared, "sql", "global"), (local, "sql", "local"),
+        (builtin, "planner", "plan"), (builtin, "editor", "edit"),
+        (local, "bad.name", "invalid"),
+    ]:
+        (folder / f"{name}.toml").write_text(f'[agent]\ndescription = "{label}"', "utf-8")
+    (local / "editor.toml").write_text("broken =", "utf-8")
+    (local / "empty.toml").write_text("[unrelated]", "utf-8")
+    assert {key: role.description for key, role in loader.discover().items()} == {
+        "planner": "plan", "reviewer": "global", "sql": "local",
+    }

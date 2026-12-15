@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Literal
 
 from kama_claude.core.compact.budget import estimate_tokens
+from kama_claude.core.llm.base import LLMProvider
+from kama_claude.core.memory.fallback import resolve_commands
 from kama_claude.core.memory.model import (
     COMMAND_LABELS,
     CONVENTION_LABELS,
@@ -16,9 +18,8 @@ from kama_claude.core.memory.model import (
     ProjectMemory,
 )
 from kama_claude.core.memory.selection import (
-    asks_for_change_verification,
-    command_relevance,
     join_with_budget,
+    match_commands,
     search_terms,
 )
 from kama_claude.core.persistence.database import Database, now
@@ -160,28 +161,28 @@ class ProjectMemoryStore:
             ).rowcount > 0
         )
 
-    async def reference(self, directory: Path, query: str) -> str:
+    async def reference(
+        self, directory: Path, query: str, *,
+        provider: LLMProvider | None = None, run_id: str = "memory",
+    ) -> str:
         terms = search_terms(query)
         if not terms:
             return ""
         ranked: list[tuple[int, str, str, ProjectMemory]] = []
         entries = await self.entries(directory)
+        match = match_commands(query, entries)
+        commands = match.scores
+        if provider is not None and match.candidates:
+            commands = await resolve_commands(match, query, provider, run_id)
         for entry in entries:
             if entry.key in COMMAND_LABELS:
-                score = command_relevance(entry.key, query, terms, entry.content)
+                score = commands.get(entry.key, 0)
             else:
                 key_terms = search_terms(" ".join((entry.key, *_SEARCH_LABELS.get(entry.key, ()))))
                 content_terms = search_terms(entry.content)
                 score = 3 * len(terms & key_terms) + len(terms & content_terms)
             if score:
                 ranked.append((score, entry.updated_at, entry.key, entry))
-
-        if asks_for_change_verification(query) and not any(
-            key in COMMAND_LABELS for _, _, key, _ in ranked
-        ):
-            test_command = next((entry for entry in entries if entry.key == "test_command"), None)
-            if test_command is not None:
-                ranked.append((3, test_command.updated_at, test_command.key, test_command))
 
         references = join_with_budget(
             (json.dumps(asdict(entry), ensure_ascii=False) for _, _, _, entry in

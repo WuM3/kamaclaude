@@ -26,17 +26,21 @@ $ARGUMENTS
 - prompt: 包含完整目标描述，要求 planner 优先输出不超过 3 步、约 300 字的计划，每步包含明确的成功标准；除非目标明确需要，不安排额外的全项目扫描或重复核查
 
 **阶段 2：执行（executor）**
-将 planner 的完整输出作为上下文，调用 spawn_agent，参数：
+调用 spawn_agent，只交接执行所需的信息。
 - description: "执行计划"
 - subagent_type: "executor"
-- prompt: 包含原始目标 + planner 输出的完整执行计划，要求 executor 逐步执行并汇报每步结果
+- prompt: 明确原始目标、用户限制和验收条件，要求 executor 逐步执行并汇报每步结果
+- context_mode: summary
+- context_summary: 用 findings 提炼计划与依赖，用 constraints 保留用户约束，用 files 列出相关路径。不要转发整段对话、密钥或原始日志
 - 读取长文件时按 read_file 返回的 next_offset 继续翻页，直到 eof=true；不能把第一页当作全文
 
 **阶段 3：审查（reviewer）**
-将 executor 的完整输出作为上下文，调用 spawn_agent，参数：
+调用 spawn_agent，要求 reviewer 独立核实证据。
 - description: "审查结果"
 - subagent_type: "reviewer"
-- prompt: 包含原始目标 + executor 的执行结果，要求 reviewer 核查目标是否达成、指出遗漏或问题
+- prompt: 包含原始目标、用户限制和验收条件，要求 reviewer 只读核查目标是否达成、指出遗漏或问题
+- context_mode: summary
+- context_summary: 用 findings 概括实际变更、验证结果与未确认项，用 constraints 保留用户约束，用 files 列出待核查路径
 
 **汇报**
 完成三阶段后，向用户汇报：

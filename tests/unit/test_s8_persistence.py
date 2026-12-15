@@ -220,6 +220,52 @@ async def test_project_memory_routes_verification_without_injecting_unrelated_co
         database.close()
 
 
+async def test_project_memory_selects_only_requested_commands(tmp_path: Path) -> None:
+    database = Database(tmp_path / "state.sqlite3")
+    memory = ProjectMemoryStore(database)
+    commands = {
+        "test": "uv run pytest tests/unit -q",
+        "lint": "uv run ruff check .",
+        "format": "uv run ruff format .",
+        "dev": "npm run dev",
+        "build": "npm run build",
+    }
+    try:
+        for name, command in commands.items():
+            await memory.save(tmp_path, f"{name}_command", command, "sess")
+        cases = [
+            ("用 ruff 做静态检查", {"lint"}),
+            ("ruff check 怎么跑", {"lint"}),
+            ("ruff format 怎么跑", {"format"}),
+            ("不要跑测试，只做静态检查", {"lint"}),
+            ("跑静态检查不要跑测试", {"lint"}),
+            ("不要用 ruff", set()),
+            ("不要用 ruff，做静态检查", set()),
+            ("不要执行测试，告诉我测试命令", {"test"}),
+            ("怎么 format 代码", {"format"}),
+            ("跑单测和静态检查", {"test", "lint"}),
+            ("跑 pytest 和静态检查", {"test", "lint"}),
+            ("用 jest 跑测试", set()),
+            ("用 prettier 格式化", set()),
+            ("How do I start the tests?", {"test"}),
+            ("What format is this file?", set()),
+            ("Don't run tests, just run lint", {"lint"}),
+            ("不要运行测试", set()),
+            ("验证这次改动，该运行哪条类型检查命令？", set()),
+            ("How do I run a type check to verify these changes?", set()),
+            ("怎么启动开发服务器", {"dev"}),
+            ("How do I run the format command?", {"format"}),
+        ]
+        for query, expected in cases:
+            result = await memory.reference(tmp_path, query)
+            assert {k for k, v in commands.items() if v in result} == expected, query
+
+        await memory.save(tmp_path, "typecheck_command", "uv run mypy src", "sess")
+        assert "uv run mypy src" in await memory.reference(tmp_path, "How do I run a type check?")
+    finally:
+        database.close()
+
+
 @pytest.mark.parametrize("state", ["prepared", "executing", "unknown", "completed"])
 async def test_retired_note_save_can_resume_old_run_without_rewriting_notes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str,

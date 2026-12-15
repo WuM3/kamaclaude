@@ -17,35 +17,48 @@ class AgentProfile:
     model: str = ""
 
 
-# 按两级优先级（项目本地 > 用户全局 > 内建）查找并解析角色配置
+# 项目本地 > 用户全局 > 内建。同名配置无效时不降级到其他权限的角色。
 class AgentProfileLoader:
     _BUILTIN_DIR = Path(__file__).parent / "builtin"
+
+    def _directories(self) -> tuple[Path, ...]:
+        return (
+            project_path(".kama/agents"),
+            Path("~/.kama/agents").expanduser(),
+            self._BUILTIN_DIR,
+        )
+
+    def discover(self) -> dict[str, AgentProfile]:
+        """Build a stable catalogue for this project's tool registry only."""
+        names = {
+            path.stem
+            for directory in self._directories()
+            for path in directory.glob("*.toml")
+            if _valid_name(path.stem)
+        }
+        return {name: profile for name in sorted(names) if (profile := self.load(name))}
 
     # 查找指定角色配置；未找到返回 None
     def load(self, name: str) -> AgentProfile | None:
         if not _valid_name(name):
             return None
-        for path in self._search_paths(name):
+        for directory in self._directories():
+            path = directory / f"{name}.toml"
             if path.exists():
+                if not path.is_file() or path.is_symlink():
+                    return None
                 try:
                     return self._parse(path, name)
-                except Exception:
+                except (OSError, ValueError):
                     return None
         return None
-
-    # 返回 [项目本地, 用户全局, 内建] 路径；load() 返回第一个存在的，项目本地优先级最高
-    def _search_paths(self, name: str) -> list[Path]:
-        builtin = self._BUILTIN_DIR / f"{name}.toml"
-        global_ = Path("~/.kama/agents").expanduser() / f"{name}.toml"
-        local = project_path(".kama/agents") / f"{name}.toml"
-        return [local, global_, builtin]
 
     # 解析 TOML 角色配置文件
     def _parse(self, path: Path, name: str) -> AgentProfile:
         with open(path, "rb") as f:
             data = tomllib.load(f)
-        agent = data.get("agent", {})
-        if not isinstance(agent, dict):
+        agent = data.get("agent")
+        if not isinstance(agent, dict) or not agent:
             raise ValueError("agent must be a table")
         if any(
             not isinstance(agent.get(key, ""), str)

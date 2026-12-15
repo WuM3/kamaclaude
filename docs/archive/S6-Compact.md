@@ -107,7 +107,7 @@ flowchart TD
 | Compactor | 另请模型写交接摘要，检查通过后由调用方决定替换哪里 |
 | SessionStore | 读写 thread、notes 和备份文件，本身不推进模型任务 |
 
-例如，在一个已经聊了很久的会话中输入“阅读 `docs/S6-Compact.md`，说明 S6 新增了哪些功能”。下面是沿真实源码推导的路径，是否发出这个工具调用仍由模型决定：
+例如，在一个已经聊了很久的会话中输入“阅读 `docs/archive/S6-Compact.md`，说明 S6 新增了哪些功能”。下面是沿真实源码推导的路径，是否发出这个工具调用仍由模型决定：
 
 负责会话的 Manager 先写入本次问题，再调用 Runner。负责准备本轮依赖的 Runner 读取历史和三层背景，创建 `ExecutionContext`，把 Provider、工具注册表、Compactor 和新消息保存回调交给 Loop。此时只是准备对象，尚未读文档或生成摘要。
 
@@ -782,7 +782,7 @@ python -m kama_claude.tui
 ### 步骤 4：读取一个较大的文件
 
 ```text
-请使用 read_file 读取 docs/S6-Compact.md，
+请使用 read_file 读取 docs/archive/S6-Compact.md，
 说明文档前面列出的 S6 功能、目标和组件分工。不要修改文件。
 ```
 

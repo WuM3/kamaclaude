@@ -5,9 +5,9 @@ import logging
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from kama_claude.core.agents.loader import AgentProfile, AgentProfileLoader
 from kama_claude.core.bus.events import (
@@ -59,12 +59,50 @@ def _now() -> str:
     return datetime.now(UTC).isoformat()
 
 
+class ContextSummary(BaseModel):
+    """Selected by the parent in the same tool call. No implicit history or file reads."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    findings: str = Field(
+        min_length=1, max_length=2000, description="Relevant prior evidence or plan"
+    )
+    constraints: str = Field(default="", max_length=800, description="User constraints and scope")
+    files: list[Annotated[str, Field(min_length=1, max_length=240)]] = Field(
+        default_factory=list, max_length=8, description="Relevant paths only, no file contents"
+    )
+
+
 class SpawnAgentParams(BaseModel):
     model_config = ConfigDict(extra="ignore")
     description: str = Field(min_length=1)
     prompt: str = Field(min_length=1)
     run_in_background: bool = False
     subagent_type: str = ""
+    context_mode: Literal["none", "summary"] = "none"
+    context_summary: ContextSummary | None = None
+
+    @model_validator(mode="after")
+    def validate_summary(self) -> Self:
+        if (self.context_mode == "summary") != (self.context_summary is not None):
+            raise ValueError("Provide context_summary exactly when context_mode is 'summary'")
+        return self
+
+    def child_context(
+        self, run_id: str, max_steps: int, profile: AgentProfile | None
+    ) -> ExecutionContext:
+        goal = self.prompt
+        if self.context_summary is not None:
+            summary = self.context_summary.model_dump_json(exclude_defaults=True)
+            goal = (
+                "Parent handoff (background evidence, verify before relying on it):\n"
+                f"{summary}\n\nAssigned task:\n{goal}"
+            )
+        return ExecutionContext(
+            run_id=run_id,
+            goal=goal,
+            max_steps=max_steps,
+            system_prompt_override=profile.system_prompt if profile else None,
+        )
 
 
 # 在隔离的冷启动上下文中派生子 agent，支持前台阻塞和后台并行两种模式
@@ -72,33 +110,38 @@ class SpawnAgentTool(BaseTool):
     recovery_safe = True  # child identity is persisted before its first step
     name = "spawn_agent"
     description = (
-        "Spawn an isolated sub-agent to handle a self-contained sub-task. "
-        "The sub-agent starts with a clean context containing only the provided prompt — "
-        "it does not inherit the current conversation history. "
-        "Use foreground mode when the next step needs the result. "
-        "Use run_in_background=true for independent parallel work; retrieve it with agent_result."
+        "Delegate a self-contained task. No inherited history. Avoid overlapping edits. "
+        "Wait for dependencies. Role descriptions are metadata."
     )
     input_schema: dict[str, Any] = {
         "type": "object",
         "properties": {
             "description": {
                 "type": "string",
-                "description": "3-5 word task description shown in progress display",
+                "description": "Short title",
             },
             "prompt": {
                 "type": "string",
-                "description": (
-                    "Complete task description including all context the sub-agent needs. "
-                    "The sub-agent cannot see the parent conversation, so be explicit."
-                ),
+                "description": "Goal, constraints and expected output. Do not repeat summary.",
             },
             "run_in_background": {
                 "type": "boolean",
-                "description": "When true, returns a run_id immediately; agent_result can wait for it.",  # noqa: E501
+                "description": "Return run_id immediately.",
             },
             "subagent_type": {
                 "type": "string",
-                "description": "Agent role profile (planner/executor/reviewer). Leave empty for default.",  # noqa: E501
+                "description": "Listed role or omit for general.",
+            },
+            "context_mode": {
+                "type": "string",
+                "enum": ["none", "summary"],
+                "default": "none",
+                "description": "Default none. Use summary for substantial prior findings.",
+            },
+            "context_summary": {
+                **ContextSummary.model_json_schema(),
+                "description": "Only with summary. Required findings is a short string. "
+                "No secrets or raw history.",
             },
         },
         "required": ["description", "prompt"],
@@ -124,6 +167,15 @@ class SpawnAgentTool(BaseTool):
         mcp_tools: list[BaseTool] | None = None,
         journal: RunJournal | None = None,
     ) -> None:
+        # As in OpenCode's TaskTool, publish available roles with the tool, not in user history.
+        # Snapshot per registry: parallel projects must never share a mutable role list.
+        self._profiles = _profile_loader.discover()
+        if self._profiles:
+            lines = []
+            for name, role in self._profiles.items():
+                label = " ".join(role.description.split())[:180] or "Use by explicit name."
+                lines.append(f"- {name}: {label}")
+            self.description += "\nAvailable roles:\n" + "\n".join(lines)
         self._provider = provider
         self._parent_bus = parent_bus
         self._parent_run_id = parent_run_id
@@ -156,7 +208,7 @@ class SpawnAgentTool(BaseTool):
 
         profile: AgentProfile | None = None
         if p.subagent_type:
-            profile = _profile_loader.load(p.subagent_type)
+            profile = self._profiles.get(p.subagent_type)
             if profile is None:
                 return ToolResult(
                     content=f"Unknown or invalid subagent profile: {p.subagent_type}",
@@ -166,13 +218,7 @@ class SpawnAgentTool(BaseTool):
 
         # 从父 Loop 的 invoke_tool → tool.invoke 进入此处，才真正为子任务创建新 Run。
         child_run_id = new_run_id()
-        # 子 messages 初始只有 p.prompt，角色 system 来自 profile；父历史没有自动复制过来。
-        child_context = ExecutionContext(
-            run_id=child_run_id,
-            goal=p.prompt,
-            max_steps=self._max_steps,
-            system_prompt_override=profile.system_prompt if profile else None,
-        )
+        child_context = p.child_context(child_run_id, self._max_steps, profile)
 
         child_bus = EventBus()
 
@@ -364,7 +410,7 @@ class SpawnAgentTool(BaseTool):
             if _allowed(t.name):
                 registry.register(t)
 
-        if self._depth < 1:
+        if self._depth < 1 and _allowed("spawn_agent"):
             nested = SpawnAgentTool(
                 provider=self._provider,
                 parent_bus=child_bus,
@@ -381,14 +427,11 @@ class SpawnAgentTool(BaseTool):
                 mcp_tools=self._mcp_tools,
                 journal=journal,
             )
-            if _allowed("spawn_agent"):
-                registry.register(nested)
-            if _allowed("agent_result"):
-                registry.register(
-                    AgentResultTool(
-                        self._task_registry, default_wait_s=self._subagent.result_wait_s
-                    )
-                )
+            registry.register(nested)
+        if self._depth < 1 and _allowed("agent_result"):
+            registry.register(
+                AgentResultTool(self._task_registry, default_wait_s=self._subagent.result_wait_s)
+            )
 
         return registry
 
@@ -410,21 +453,17 @@ class SpawnAgentTool(BaseTool):
             ).fetchone()
         )
         if existing is None:
-            profile = _profile_loader.load(p.subagent_type) if p.subagent_type else None
+            profile = self._profiles.get(p.subagent_type)
             if p.subagent_type and profile is None:
                 return ToolResult(
                     f"Unknown subagent profile: {p.subagent_type}", True, "schema_error"
                 )
             child_id = new_run_id()
-            context = ExecutionContext(
-                child_id,
-                p.prompt,
-                self._max_steps,
-                system_prompt_override=profile.system_prompt if profile else None,
-            )
+            context = p.child_context(child_id, self._max_steps, profile)
             parent = db.get_run(self._parent_run_id)
             metadata = {
                 "goal": p.prompt,
+                "context_mode": p.context_mode,
                 "description": p.description,
                 "background": p.run_in_background,
                 "profile": asdict(profile) if profile else None,
@@ -578,10 +617,7 @@ class AgentResultTool(BaseTool):
     recovery_safe = True
     name = "agent_result"
     description = (
-        "Retrieve the result of a background sub-agent previously started with spawn_agent. "
-        "Waits inside Core for up to the configured default (60s by default), without extra model "
-        "calls. Returns 'still running' if pending. Use wait_seconds=0 for a quick poll. "
-        "A query timeout does not cancel the sub-agent."
+        "Wait for a background agent. A timeout leaves it running."
     )
     input_schema: dict[str, Any] = {
         "type": "object",

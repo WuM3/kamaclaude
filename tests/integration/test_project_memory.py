@@ -167,11 +167,55 @@ async def test_project_memory_explicit_language_and_temporary_task(
         assert captured[1][-1]["content"] == query
         assert await _entries(client, c) == []
 
+        # A question without punctuation must reach chat and leave the saved command intact.
+        await _send(client, b, "本项目默认用 pytest 吗")
+        assert command in str(captured[-1][-1]["content"])
+        assert "本项目默认用 pytest 吗" in str(captured[-1][-1]["content"])
+        assert await _entries(client, a) == [record]
+
         await _send(client, c, "这次只跑单元测试")
         assert "unit" in str(captured[-1][-1]["content"])
         assert await _entries(client, c) == []
         c_history = await client.send_command("session.get_history", {"session_id": c})
         assert {"role": "user", "content": "这次只跑单元测试"} in c_history["messages"]
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_chat_resolves_ambiguous_commands_before_main_request(
+    session_core: tuple[CoreApp, int], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled: bool,
+) -> None:
+    core, port = session_core
+    project = tmp_path / "intent"
+    project.mkdir()
+    requests = []
+    decision = '{"required":["lint_command"],"excluded":["test_command"]}'
+
+    class Model:
+        async def chat(self, messages, tool_schemas, bus, run_id, *, step=0, system=None):
+            requests.append((run_id, messages))
+            if run_id.endswith(":intent"):
+                assert not tool_schemas
+                return LlmResponse("end_turn", text=decision)
+            return LlmResponse("end_turn", text="完成")
+
+    monkeypatch.setattr(runner, "AnthropicProvider", lambda model: Model())
+    monkeypatch.setattr(core._config.llm, "memory_intent_fallback", enabled)
+    async with connected(port) as client:
+        sid = await _create_session(client, project)
+        await _send(client, sid, "本项目默认用 pytest")
+        await _send(client, sid, "本项目默认用 ruff check src")
+        assert not requests
+        before = await _entries(client, sid)
+        query = "只跑静态检查，测试就免了"
+        result = await _send(client, sid, query)
+        run = result["run_id"]
+        assert [r[0] for r in requests] == ([run + ":intent", run] if enabled else [run])
+        prompt = str(requests[-1][1][-1]["content"])
+        assert "ruff check src" in prompt and query in prompt
+        assert ("pytest" in prompt) == (not enabled)
+        history = await client.send_command("session.get_history", {"session_id": sid})
+        assert "required" not in str(history) and "required" not in prompt
+        assert await _entries(client, sid) == before
 
 
 async def test_project_memory_extracts_once_checks_evidence_and_preserves_confirmed_value(

@@ -155,6 +155,7 @@ class CoreApp:
         content: str,
         request_id: str | None = None,
     ) -> tuple[str, asyncio.Task[str]]:
+        # 生成本轮任务的唯一 ID
         run_id = new_run_id()
         # 这里的 Task 属于 Core 的事件循环，不是 TUI 中等待响应的那个 Task。
         # 把同一个 run_id 交给 Manager，用户消息、meta、工具事件才能对应到同一轮。
@@ -162,7 +163,7 @@ class CoreApp:
             self._session_manager().send_message(sid, content, run_id=run_id, request_id=request_id)
         )
         self._current_run_task = task
-        # Core 保留这些 Task 的引用，客户端退出后仍由 Core 管理；服务关闭时统一取消。
+        # Core 保留这些 Task 的引用，客户端退出后继续管理，服务关闭时统一取消。
         self._running_runs.add(task)
         task.add_done_callback(lambda done: self._report_run_result(run_id, done))
         return run_id, task
@@ -479,6 +480,7 @@ class CoreApp:
         self._start_time = time.monotonic()
         self._config = get_config()
         setup_logging(self._config)
+        # Core 启动时创建权限管理器
         self._permission_manager = PermissionManager(
             policy_file=Path(
                 os.environ.get("KAMA_POLICY_FILE", "~/.kama/policy.toml")

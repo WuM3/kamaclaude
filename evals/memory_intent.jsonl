@@ -1,0 +1,40 @@
+{"id":"W01","task":"write","intent":"明确设置","text":"记住，本项目默认用 uv run pytest","expected":["test_command","uv run pytest"],"reason":"明确设置默认测试命令"}
+{"id":"W02","task":"write","intent":"明确设置","text":"本仓库的测试命令改为 `python -m pytest -q`","expected":["test_command","python -m pytest -q"],"reason":"替换命令并去掉反引号"}
+{"id":"W03","task":"write","intent":"明确设置","text":"今后这个项目统一使用 pnpm run build","expected":["build_command","pnpm run build"],"reason":"构建工具可唯一推断"}
+{"id":"W04","task":"write","intent":"明确设置","text":"记下，当前项目默认用 ruff check src","expected":["lint_command","ruff check src"],"reason":"检查子命令"}
+{"id":"W05","task":"write","intent":"明确设置","text":"以后本项目默认用 ruff format src","expected":["format_command","ruff format src"],"reason":"格式化子命令"}
+{"id":"W06","task":"write","intent":"明确设置","text":"从现在起本仓库默认用 mypy app","expected":["typecheck_command","mypy app"],"reason":"明确类型检查"}
+{"id":"W07","task":"write","intent":"明确设置","text":"请记住：本项目默认使用 bash","expected":["convention.shell","bash"],"reason":"设置默认终端"}
+{"id":"W08","task":"write","intent":"明确设置","text":"今后本项目缩进统一用 2 个空格","expected":["convention.indentation","缩进 = 2 个空格"],"reason":"明确缩进宽度"}
+{"id":"W09","task":"write","intent":"明确设置","text":"以后在这个项目里，测试一律用 pytest -q","expected":["test_command","pytest -q"],"reason":"口语化但长期范围和命令明确"}
+{"id":"W10","task":"write","intent":"明确设置","text":"本项目测试命令改为 `pytest -k '还是'`","expected":["test_command","pytest -k '还是'"],"reason":"选择词在原样命令内部"}
+{"id":"W11","task":"write","intent":"提问","text":"本项目默认用 pytest 吗","expected":null,"reason":"没有问号也属于确认"}
+{"id":"W12","task":"write","intent":"提问","text":"记住，本项目测试命令是什么","expected":null,"reason":"问当前值，未提供新值"}
+{"id":"W13","task":"write","intent":"提问","text":"本仓库默认用 ruff check 还是 ruff format","expected":null,"reason":"两个选项尚未决定"}
+{"id":"W14","task":"write","intent":"提问","text":"本项目默认用 pytest 对吧","expected":null,"reason":"向助手求证"}
+{"id":"W15","task":"write","intent":"提问","text":"本仓库默认用 pytest 没错吧","expected":null,"reason":"语气词表明要确认"}
+{"id":"W16","task":"write","intent":"临时","text":"这轮帮我运行一下 pytest -q","expected":null,"reason":"只要求执行"}
+{"id":"W17","task":"write","intent":"临时","text":"记住，本项目默认用 pytest 临时验证一下","expected":null,"reason":"有临时限制，不能直接覆盖"}
+{"id":"W18","task":"write","intent":"否定","text":"以后这个项目不用 pytest 了","expected":null,"reason":"撤销旧设置不等于指定新的测试命令"}
+{"id":"W19","task":"write","intent":"复合","text":"本项目默认用 pytest 和 mypy","expected":null,"reason":"未区分两种命令用途"}
+{"id":"W20","task":"write","intent":"复合","text":"本项目默认用 pytest，顺便解释一下 -q","expected":null,"reason":"还有解释请求，直接保存会跳过对话"}
+{"id":"R01","task":"retrieve","intent":"别名","text":"能帮我跑一下单测吗","expected":["test_command"],"reason":"单测是测试的简称"}
+{"id":"R02","task":"retrieve","intent":"工具区分","text":"项目里 ruff check 该怎么写","expected":["lint_command"],"reason":"check 指向静态检查"}
+{"id":"R03","task":"retrieve","intent":"工具区分","text":"请给出 ruff format 的完整命令","expected":["format_command"],"reason":"format 指向格式化"}
+{"id":"R04","task":"retrieve","intent":"否定","text":"先别跑测试，只做静态检查","expected":["lint_command"],"reason":"本轮排除了测试"}
+{"id":"R05","task":"retrieve","intent":"否定","text":"跑测试不要执行格式化","expected":["test_command"],"reason":"后半句否定格式化"}
+{"id":"R06","task":"retrieve","intent":"否定","text":"不要用 ruff","expected":[],"reason":"两条 Ruff 命令都不需要"}
+{"id":"R07","task":"retrieve","intent":"多意图","text":"请依次运行单测和代码检查","expected":["lint_command","test_command"],"reason":"要求两类命令"}
+{"id":"R08","task":"retrieve","intent":"多意图","text":"先构建，再启动开发服务器","expected":["build_command","dev_command"],"reason":"两个阶段都需要命令"}
+{"id":"R09","task":"retrieve","intent":"缺失","text":"验证这次改动应该运行哪条类型检查命令","expected":[],"reason":"项目未保存类型检查命令"}
+{"id":"R10","task":"retrieve","intent":"缺失","text":"What should I run to verify the changes with a type check?","expected":[],"reason":"缺失类别不能用测试代替"}
+{"id":"R11","task":"retrieve","intent":"工具冲突","text":"用 vitest 跑测试","expected":[],"reason":"仅存的测试命令指定 pytest"}
+{"id":"R12","task":"retrieve","intent":"工具冲突","text":"请用 prettier 格式化代码","expected":[],"reason":"已有格式化工具是 Ruff"}
+{"id":"R13","task":"retrieve","intent":"无关","text":"What format is this file?","expected":[],"reason":"询问文件类型"}
+{"id":"R14","task":"retrieve","intent":"无关","text":"用 Python 统计表格的行数","expected":[],"reason":"没有工程命令需求"}
+{"id":"R15","task":"retrieve","intent":"通用验证","text":"验证这次改动应该运行哪条命令","expected":["test_command"],"reason":"按项目通用验收规则优先测试"}
+{"id":"R16","task":"retrieve","intent":"别名","text":"怎么把开发服务启动起来","expected":["dev_command"],"reason":"需要开发服务器命令"}
+{"id":"R17","task":"retrieve","intent":"英文","text":"How do I start the tests?","expected":["test_command"],"reason":"start 是动词"}
+{"id":"R18","task":"retrieve","intent":"口语","text":"发版之前帮我把自动化用例跑一遍","expected":["test_command"],"reason":"要求运行自动化测试"}
+{"id":"R19","task":"retrieve","intent":"否定","text":"只跑静态检查，测试就免了","expected":["lint_command"],"reason":"后置否定测试"}
+{"id":"R20","task":"retrieve","intent":"英文","text":"How do I format my code?","expected":["format_command"],"reason":"询问代码格式化"}

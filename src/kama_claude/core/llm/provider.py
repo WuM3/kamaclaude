@@ -16,7 +16,7 @@ from kama_claude.core.bus.events import (
 )
 from kama_claude.core.compact.budget import DEFAULT_CONTEXT_WINDOW, MAX_OUTPUT_TOKENS
 from kama_claude.core.events.bus import EventBus
-from kama_claude.core.llm.base import DEFAULT_SYSTEM_PROMPT
+from kama_claude.core.llm.base import build_system_prompt
 from kama_claude.core.llm.types import LlmResponse, ToolCallBlock, UsageStats
 
 _MODEL_CONTEXT_WINDOWS: dict[str, int] = {
@@ -34,9 +34,6 @@ log = logging.getLogger(__name__)
 # 返回指定模型的最大 context window token 数
 def _context_window(model: str) -> int:
     return _MODEL_CONTEXT_WINDOWS.get(model, DEFAULT_CONTEXT_WINDOW)
-
-
-_SYSTEM_PROMPT = DEFAULT_SYSTEM_PROMPT
 
 
 # 返回当前 UTC 时间的 ISO 8601 字符串
@@ -82,7 +79,7 @@ class AnthropicProvider:
         system_blocks: list[dict[str, object]] = [
             {
                 "type": "text",
-                "text": system or _SYSTEM_PROMPT,
+                "text": system or build_system_prompt(tool_schemas),
                 "cache_control": {"type": "ephemeral"},
             },
         ]

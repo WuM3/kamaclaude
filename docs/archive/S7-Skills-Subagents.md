@@ -29,7 +29,7 @@
 - [2. 斜杠命令：把输入变成工作流](#skills)
 - [3. 工具白名单：协调者的能力边界](#whitelist)
 - [4. spawn_agent：创建独立上下文](#spawn)
-- [5. 角色配置：planner、executor、reviewer](#profiles)
+- [5. 子 Agent 角色发现与配置](#profiles)
 - [6. 事件桥：子 Agent 的进度怎样进入 TUI](#events)
 - [7. 后台子 Agent：注册、查询与生命周期](#background)
 - [8. MCP：从外部服务到普通工具](#mcp)
@@ -256,6 +256,8 @@ class SpawnAgentParams(BaseModel):
     prompt: str
     run_in_background: bool = False
     subagent_type: str = ""
+    context_mode: Literal["none", "summary"] = "none"
+    context_summary: ContextSummary | None = None
 ```
 
 | 参数 | 作用 |
@@ -263,18 +265,17 @@ class SpawnAgentParams(BaseModel):
 | `description` | 界面上显示的简短任务名称 |
 | `prompt` | 子 Agent 所需的完整目标、背景、约束和交付要求 |
 | `run_in_background` | 是否启动后立即返回，让任务后台运行 |
-| `subagent_type` | 选择角色配置；如 planner、executor、reviewer |
+| `subagent_type` | 使用工具描述中列出的角色，留空则启动通用子 Agent |
+| `context_mode` | 默认 `none` 只传 prompt，`summary` 额外传递父模型整理的摘要 |
+| `context_summary` | 仅在 summary 模式下必填。必需的 findings 最多 2000 字符，可选 constraints 最多 800 字符，files 最多 8 条路径，每条最多 240 字符 |
+
+父模型在同一次工具调用中选取相关信息，不需要额外的摘要模型请求。摘要与任务一起放入子 Run 的首条用户消息，恢复时从检查点读取。路径只作提示，不会自动读取文件。父模型应省略无关数据和密钥。
 
 ### 4.2 每个子任务新建哪些对象
 
 ```python
 child_run_id = new_run_id()
-child_context = ExecutionContext(
-    run_id=child_run_id,
-    goal=p.prompt,
-    max_steps=self._max_steps,
-    system_prompt_override=profile.system_prompt if profile else None,
-)
+child_context = p.child_context(child_run_id, self._max_steps, profile)
 
 child_bus = EventBus()
 child_registry = self._build_child_registry(child_bus, child_run_id, profile)
@@ -318,7 +319,7 @@ child_loop = AgentLoop(self._provider, child_registry, child_bus, ...)
 用简体中文输出：风险、源码依据、建议验证方式。
 ```
 
-嵌套还有深度限制：`_depth >= 2` 会拒绝继续派生；较深层的 Registry 也不再注册 spawn 工具。默认最多支持“父 → 子 → 孙”这两层派生；内建三个角色均未获准使用 `spawn_agent`，所以正常角色链并不依靠嵌套派生。深度限制不限制同级任务总数。
+嵌套默认最多支持“父 → 子 → 孙”两层。内置角色均未获准使用 `spawn_agent`。深度限制不限制同级任务总数。
 
 ### 4.5 把一次任务从输入接到返回
 
@@ -329,13 +330,13 @@ child_loop = AgentLoop(self._provider, child_registry, child_bus, ...)
 3. **父模型决定先找 planner。** 例如它返回 `spawn_agent`，参数含 `subagent_type="planner"` 和完整分析目标。此刻只是得到工具请求；父 Loop 还要调用 `invoke_tool()`，完成参数检查、权限审批等，再进入实际的 `SpawnAgentTool.invoke()`。
 4. **SpawnAgentTool 另开一份子上下文。** 它加载 planner 角色，构造新的 Context、Registry、Bus 和 Loop，再 `await self._run_child(...)`。子 Loop 使用同一个 Provider 请求模型；子模型要求 `read_file` 时，仍走自己的 `invoke_tool()`，文件内容进入子 messages，随后才交给下一次子模型请求。父调用在这里等，TUI 仍能收到子进度。
 5. **planner 完成后把结论交回父循环。** 子 Loop 将最终文字存入 `child_context.result`；`_context_result()` 将它包装成 ToolResult，返回给父 Loop。父 Loop 把结果加入父 messages，再请求父模型。直到这一刻，父模型才收到 planner 的最终计划。
-6. **父模型继续创建 executor、reviewer。** 它把目标和计划写入 executor 的 prompt；收到执行结果后，再把目标和执行结果写入 reviewer 的 prompt。两次都重复前面的工具调用、子循环和返回流程。最后父模型给出最终文字，父 Loop 才以 `end_turn` 正常结束。
+6. **父模型继续创建 executor、reviewer。** 内置 Skill 要求在 prompt 写明目标与限制，在 context_summary 提供上一阶段的计划或执行证据。最后由父模型汇总。
 
-这解释了为何子任务 prompt 不能只写“按上面的计划做”：代码只把这个 prompt 放进新 Context，不会自动把父 messages 或另一位角色的消息搬过去。
+只写“按上面的计划做”会遗漏关键信息，因为子 Agent 没有父会话的完整历史。
 
 <a id="profiles"></a>
 
-## 5. 角色配置：planner、executor、reviewer
+## 5. 子 Agent 角色发现与配置
 
 Skill 组织当前流程，角色配置决定某个子 Agent 的职责和能力。
 
@@ -350,11 +351,16 @@ allowed_tools = ["read_file", "list_dir", "task_create", "task_update"]
 
 角色文件查找顺序：项目 `.kama/agents/` → 用户 `~/.kama/agents/` → 内建 `core/agents/builtin/`。
 
+注册 `spawn_agent` 时会扫描这三个目录。同名配置按优先级取一份，较高优先级的无效配置不会回退到其他同名角色。主模型看到的是角色名和简介，角色系统指令留给子 Agent。修改配置后，下一轮新建工具表时生效。
+
+角色列表参考 [OpenCode TaskTool](https://github.com/anomalyco/opencode/blob/v1.2.0/packages/opencode/src/tool/task.ts#L27-L43)。独立任务的委派说明参考 [Deep Agents](https://github.com/langchain-ai/deepagents/blob/main/libs/deepagents/deepagents/middleware/subagents.py)。相比 [Codex 的可选历史继承](https://github.com/openai/codex/blob/main/codex-rs/core/src/tools/handlers/multi_agents/spawn.rs)，本项目只支持独立任务和显式摘要两种交接方式。
+
 | 角色 | 职责 | 内建白名单 |
 |---|---|---|
 | planner | 制定计划和成功标准 | `read_file`、`list_dir`、`task_create`、`task_update` |
-| executor | 按计划执行并报告产出 | `bash`、`read_file`、`write_file`、`list_dir`、`task_update`、`task_list` |
-| reviewer | 检查实际产出和遗漏 | `read_file`、`list_dir`、`bash` |
+| explorer | 只读探索调用链和测试位置 | `read_file`、`list_dir` |
+| executor | 按计划执行并报告产出 | `bash`、`shell`、`read_file`、`write_file`、`list_dir`、`task_update`、`task_list` |
+| reviewer | 检查实际产出和遗漏 | `read_file`、`list_dir`、`bash`、`shell` |
 
 父协调者没有 `write_file`，仍能派出有 `write_file` 的 executor，因为子 Registry 按自己的角色重新构造。
 
@@ -707,7 +713,7 @@ TCP 与 HTTP 不属于同一协议层。这里要比较的是自定义 TCP 消�
 
 - 当前客户端把 text、资源文本/URI 转为字符串，对其他内容类型给出占位文字，未完整保留图片和结构化结果。
 - 已支持工具分页和服务端 ping；服务端通知仍不做业务处理，同一连接也不是多请求并发分发器。
-- 子 Agent 已能注入发现到的 MCP 工具，但默认三个角色都没有相应工具名；需要在自定义角色中明确允许。
+- 子 Agent 可以使用发现到的 MCP 工具。内置角色都没有相应工具名，需要在自定义角色中明确允许。
 - `/orchestrate` 默认也没有任何 `server__tool`。测试 MCP 时应使用拥有该工具的普通 run。
 - 网络断开不代表服务端没有执行请求。有副作用的工具不能一律自动重试。
 - McpTool 当前没有声明 `retry_safe=True`，不会仅因套用了 S5 的调用框架就自动重试。
@@ -1031,4 +1037,4 @@ $events | Where-Object {
 - [MCP 2025-11-25：传输规范](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
 - [MCP 官方 Python SDK](https://github.com/modelcontextprotocol/python-sdk)
 
-本文使用 GitHub Flavored Markdown、GitHub 提醒块和 Mermaid 图表。当前保存于 `docs/S7-Skills-Subagents.md`，与根目录的简版 README 配合阅读；不依赖作者机器上的绝对路径或私人运行日志。
+本文使用 GitHub Flavored Markdown、GitHub 提醒块和 Mermaid 图表。当前保存于 `docs/archive/S7-Skills-Subagents.md`，与根目录的简版 README 配合阅读；不依赖作者机器上的绝对路径或私人运行日志。

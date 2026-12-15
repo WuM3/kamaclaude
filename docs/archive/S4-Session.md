@@ -24,11 +24,11 @@
 
 | 原说明容易产生的理解 | 当前代码的实际行为 | 源码依据 |
 | --- | --- | --- |
-| `run_and_capture()` 自己读取历史 | 它调用 `run()`；读取历史、准备工具和执行 Loop 都在 `run()` 中 | [runner.py:97](../src/kama_claude/core/runner.py#L97) |
-| 有 Session 就有 `note_save` | 仅 `mode="chat"` 注册；`kama run` 的 `one_shot` 不注册 | [runner.py:71](../src/kama_claude/core/runner.py#L71) |
-| 每次模型请求前都重新读笔记文件 | 每轮 Run 开始时读取一次；本轮新保存的笔记在下一轮 Run 的 system prompt 中生效 | [runner.py:106](../src/kama_claude/core/runner.py#L106) |
-| Run 一结束，界面就开放输入 | `run.finished` 负责展示结果；`session.waiting_for_input` 才恢复聊天输入 | [app.py:429](../src/kama_claude/tui/app.py#L429) |
-| S4 会裁剪历史，或重启后自动接回旧会话 | 当前完整读取历史，只跳过损坏行和不完整工具交互；旧会话的内存索引不会跨 Core 重启恢复 | [store.py:87](../src/kama_claude/core/session/store.py#L87)、[manager.py:155](../src/kama_claude/core/session/manager.py#L155) |
+| `run_and_capture()` 自己读取历史 | 它调用 `run()`；读取历史、准备工具和执行 Loop 都在 `run()` 中 | [runner.py:97](../../src/kama_claude/core/runner.py#L97) |
+| 有 Session 就有 `note_save` | 仅 `mode="chat"` 注册；`kama run` 的 `one_shot` 不注册 | [runner.py:71](../../src/kama_claude/core/runner.py#L71) |
+| 每次模型请求前都重新读笔记文件 | 每轮 Run 开始时读取一次；本轮新保存的笔记在下一轮 Run 的 system prompt 中生效 | [runner.py:106](../../src/kama_claude/core/runner.py#L106) |
+| Run 一结束，界面就开放输入 | `run.finished` 负责展示结果；`session.waiting_for_input` 才恢复聊天输入 | [app.py:429](../../src/kama_claude/tui/app.py#L429) |
+| S4 会裁剪历史，或重启后自动接回旧会话 | 当前完整读取历史，只跳过损坏行和不完整工具交互；旧会话的内存索引不会跨 Core 重启恢复 | [store.py:87](../../src/kama_claude/core/session/store.py#L87)、[manager.py:155](../../src/kama_claude/core/session/manager.py#L155) |
 
 ## 目录
 
@@ -207,7 +207,7 @@ Session
 
 文件按需创建：`session.create` 先写 `meta.json`；第一次发送消息才写 `thread.jsonl`；模型成功调用 `note_save` 后才出现 `notes.md`。`.tasks/` 属于某个 Run，每轮会创建新的 TaskManager，S4 没有让不同 Run 共用一套任务卡。
 
-默认目录来自 [CoreApp 初始化](../src/kama_claude/core/daemon.py#L52)，也可以在启动 Core 的 PowerShell 中设置 `$env:KAMA_SESSIONS_DIR`。`run_id` 中的日期时间由 UTC 生成，文件中的 ISO 时间也使用 UTC；它可能与北京时间的钟点不同。
+默认目录来自 [CoreApp 初始化](../../src/kama_claude/core/daemon.py#L52)，也可以在启动 Core 的 PowerShell 中设置 `$env:KAMA_SESSIONS_DIR`。`run_id` 中的日期时间由 UTC 生成，文件中的 ISO 时间也使用 UTC；它可能与北京时间的钟点不同。
 
 **文件保存了，不代表重启后会话自动接上。** 当前 `SessionManager._sessions` 和 `_locks` 是 Core 内存中的字典。Core 重启后，S4 不会扫描 `meta.json` 重建它们。TUI 在同一个 Core 上断线重连可以接着工作；Core 已重启时，旧 ID 会返回 `session not found`，TUI 随后创建新会话。
 
@@ -332,7 +332,7 @@ stateDiagram-v2
 
 白话说，第二条输入应该等第一条处理完、历史写回后再开始。否则两轮都只看到同一份旧消息，就接不上话。S4 对已进入 Manager 的并发调用采取“忙时拒绝”，没有实现会话消息队列。
 
-忙碌检查位于 Manager，不是收取 TCP 字节的那一刻。[SocketServer._read_loop()](../src/kama_claude/core/ipc/server.py#L140) 在一条连接内逐个等待 handler；验证并发拒绝时应使用两条连接访问同一 `session_id`。TUI 正常使用时会禁用输入，不会主动发出第二条。
+忙碌检查位于 Manager，不是收取 TCP 字节的那一刻。[SocketServer._read_loop()](../../src/kama_claude/core/ipc/server.py#L140) 在一条连接内逐个等待 handler；验证并发拒绝时应使用两条连接访问同一 `session_id`。TUI 正常使用时会禁用输入，不会主动发出第二条。
 
 > [!CAUTION]
 > 只在写文件的那一小会儿加锁不够。例如第一轮读到项目版本后还没回答，第二轮已经开始解释“刚才那个版本”，它就拿不到完整的第一轮结果。锁需要覆盖读取历史、问模型、执行工具和写回消息这一整段。
@@ -384,7 +384,7 @@ AgentRunner 读完后也不能再添加同一条问题，否则模型会收到�
 
 ## 🔄 AgentRunner 怎样恢复上下文
 
-入口仍是 `run_and_capture()`，它调用 `run()` 后，把返回的 ExecutionContext 中的 `status / result / reason` 包成 RunOutcome。下面摘录的是实际读取文件的 **`run()`**，见 [runner.py:106](../src/kama_claude/core/runner.py#L106)。
+入口仍是 `run_and_capture()`，它调用 `run()` 后，把返回的 ExecutionContext 中的 `status / result / reason` 包成 RunOutcome。下面摘录的是实际读取文件的 **`run()`**，见 [runner.py:106](../../src/kama_claude/core/runner.py#L106)。
 
 ```python
 async def run(
@@ -575,7 +575,7 @@ system prompt 是这次模型请求中的总体规则和背景。Runner 在每�
 
 多次请求会重复发送工具说明和总体规则。Prompt Cache 可以理解成“让模型服务复用之前处理过的那部分开头内容”，有机会减少重复处理的成本和等待时间。应用仍需构造并发送本次请求，是否命中以服务端返回的统计为准。
 
-当前 [AnthropicProvider.chat()](../src/kama_claude/core/llm/provider.py#L33) 把 `cache_control={"type":"ephemeral"}` 加在 system 文本块和最后一个工具 schema 上；没有给 `messages` 中的历史内容设置缓存标记。因此不能把“较早 history 已经整体缓存”当作本分支的实现结论。
+当前 [AnthropicProvider.chat()](../../src/kama_claude/core/llm/provider.py#L33) 把 `cache_control={"type":"ephemeral"}` 加在 system 文本块和最后一个工具 schema 上；没有给 `messages` 中的历史内容设置缓存标记。因此不能把“较早 history 已经整体缓存”当作本分支的实现结论。
 
 ```mermaid
 flowchart LR
@@ -915,13 +915,13 @@ flowchart LR
 | Session 模型 | `src/kama_claude/core/session/model.py` |
 | Session 文件读写 | `src/kama_claude/core/session/store.py` |
 | 生命周期、锁和消息调度 | `src/kama_claude/core/session/manager.py` |
-| IPC handler 注册、后台 Run 托管 | [daemon.py:239](../src/kama_claude/core/daemon.py#L239)；`core/app.py` 只是兼容旧导入路径 |
+| IPC handler 注册、后台 Run 托管 | [daemon.py:239](../../src/kama_claude/core/daemon.py#L239)；`core/app.py` 只是兼容旧导入路径 |
 | history 与 notes 恢复 | `src/kama_claude/core/runner.py` |
 | system prompt 拼接 | `src/kama_claude/core/context.py` |
 | `note_save` 工具 | `src/kama_claude/core/tools/builtin/note_save.py` |
 | TUI 输入框和状态联动 | `src/kama_claude/tui/app.py` |
-| 增量写回回调的实际调用者 | [loop.py:39](../src/kama_claude/core/loop.py#L39) |
-| 缓存标记及真实模型调用 | [llm/provider.py:33](../src/kama_claude/core/llm/provider.py#L33) |
+| 增量写回回调的实际调用者 | [loop.py:39](../../src/kama_claude/core/loop.py#L39) |
+| 缓存标记及真实模型调用 | [llm/provider.py:33](../../src/kama_claude/core/llm/provider.py#L33) |
 
 配套测试建议按下面的顺序阅读：
 

@@ -271,6 +271,64 @@ async def test_orchestrate_runs_three_isolated_roles_over_ipc(
     assert "S7 自包含目标 planner" in thread and "验证输出" not in thread
 
 
+async def test_parent_delegates_selected_context_to_discovered_role(
+    s7_core: tuple[CoreApp, int, asyncio.Task[None]], tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    core, port, _ = s7_core
+    profiles = tmp_path / ".kama" / "agents"
+    profiles.mkdir(parents=True, exist_ok=True)
+    (profiles / "orders.toml").write_text(
+        '[agent]\ndescription="检查订单查询"\nsystem_prompt="ORDER_ROLE"\n'
+        'allowed_tools=["read_file"]', encoding="utf-8",
+    )
+    child_ids = []
+
+    class Provider:
+        async def chat(self, messages: Any, tool_schemas: Any, bus: EventBus,
+                       run_id: str, *, step: int = 0, system: str = "") -> LlmResponse:
+            if system.startswith("ORDER_ROLE"):
+                assert len(messages) == 1 and messages[0]["role"] == "user"
+                goal = messages[0]["content"]
+                assert "PARENT_ONLY" not in goal and "orders.py" in goal
+                assert goal.count("get_orders") == 1 and "只读" in goal and "核对分页" in goal
+                assert [tool["name"] for tool in tool_schemas] == ["read_file"]
+                child_ids.append(run_id)
+                return LlmResponse(stop_reason="end_turn", text="审查完成")
+            if step == 1:
+                spawn = next(t for t in tool_schemas if t["name"] == "spawn_agent")
+                assert "orders: 检查订单查询" in spawn["description"]
+                assert "ORDER_ROLE" not in spawn["description"]
+                return LlmResponse(stop_reason="tool_use", tool_calls=[ToolCallBlock(
+                    "audit", "spawn_agent", {
+                        "description": "订单审查", "subagent_type": "orders", "prompt": "核对分页",
+                        "context_mode": "summary", "context_summary": {
+                            "findings": "入口为 get_orders", "files": ["orders.py"],
+                            "constraints": "只读",
+                        },
+                    },
+                )])
+            assert messages[-1]["content"][0]["content"] == "审查完成"
+            return LlmResponse(stop_reason="end_turn", text="汇总完成")
+
+    monkeypatch.setattr(runner, "AnthropicProvider", lambda model: Provider())
+    core._permission_manager = PermissionManager({
+        "spawn_agent": ToolPolicy(default=PermissionDecision.ALLOW),
+    })
+    async with connected(port) as client:
+        created = await client.send_command("session.create", {"mode": "chat"})
+        result = await asyncio.wait_for(client.send_command("session.send_message", {
+            "session_id": created["session_id"], "content": "检查订单查询 PARENT_ONLY",
+        }), 10)
+    db = core._session_manager()._store.db
+    assert db is not None and len(child_ids) == 1
+    child = db.get_run(child_ids[0])
+    assert child and child["parent_run_id"] == result["run_id"]
+    assert child["metadata"]["context_mode"] == "summary"
+    assert child["checkpoint"]["context"]["goal"].count("get_orders") == 1
+    assert db.get_run(result["run_id"])["status"] == "success"
+
+
 class BackgroundProvider:
     # 用事件控制真实子循环的完成时刻，以稳定覆盖 pending、失败与取消。
     def __init__(self, fail: bool = False) -> None:

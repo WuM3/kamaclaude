@@ -6,12 +6,13 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from pydantic import ValidationError
 
 from kama_claude.core.config import SubagentConfig
 from kama_claude.core.events.bus import EventBus
 from kama_claude.core.llm.types import LlmResponse, UsageStats
 from kama_claude.core.subagent.registry import BackgroundTaskRegistry
-from kama_claude.core.subagent.tool import AgentResultTool, SpawnAgentTool
+from kama_claude.core.subagent.tool import AgentResultTool, SpawnAgentParams, SpawnAgentTool
 
 
 def _make_provider(result_text: str = "child done") -> Any:
@@ -56,6 +57,96 @@ def _make_tool(
         subagent_config=SubagentConfig(run_timeout_s=timeout_s),
     )
     return tool, registry, bus
+
+
+@pytest.mark.parametrize("extra", [
+    {"context_mode": "summary"},
+    {"context_mode": "full"},
+    {"context_summary": {"findings": "unexpected"}},
+    {"context_mode": "summary", "context_summary": {"findings": "  "}},
+    {"context_mode": "summary", "context_summary": {"findings": "x" * 2001}},
+    {"context_mode": "summary", "context_summary": {"findings": "ok", "files": ["x"] * 9}},
+    {"context_mode": "summary", "context_summary": {"findings": "ok", "history": []}},
+])
+def test_invalid_handoffs_are_rejected_before_execution(extra: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError):
+        SpawnAgentParams.model_validate({"description": "read", "prompt": "check", **extra})
+
+
+async def test_project_roles_and_selective_handoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kama_claude.core.runtime import execution_directory
+
+    monkeypatch.chdir(tmp_path)
+    local = tmp_path / "shop" / ".kama" / "agents"
+    local.mkdir(parents=True)
+    (local / "order_audit.toml").write_text(
+        '[agent]\ndescription="检查订单查询"\nsystem_prompt="PRIVATE_ROLE"\n'
+        'allowed_tools=["read_file"]', "utf-8",
+    )
+    provider = _make_provider()
+    token = execution_directory.set(tmp_path / "shop")
+    try:
+        tool, _, _ = _make_tool(tmp_path, provider)
+        assert "order_audit: 检查订单查询" in tool.description
+        assert "PRIVATE_ROLE" not in tool.description
+        result = await tool.invoke({
+            "description": "核对", "prompt": "返回依据", "subagent_type": "order_audit",
+            "context_mode": "summary",
+            "context_summary": {
+                "findings": "之前定位到 get_orders", "files": ["orders.py"], "constraints": "只读",
+            },
+        })
+    finally:
+        execution_directory.reset(token)
+    other, _, _ = _make_tool(tmp_path)
+    assert "order_audit" not in other.description
+    assert not result.is_error
+    provider.chat.assert_awaited_once()
+    call = provider.chat.await_args.kwargs
+    assert [t["name"] for t in call["tool_schemas"]] == ["read_file"]
+    assert call["system"].startswith("PRIVATE_ROLE") and "get_orders" not in call["system"]
+    assert len(call["messages"]) == 1
+    goal = call["messages"][0]["content"]
+    assert all(key in goal for key in ("返回依据", "get_orders", "只读", "orders.py"))
+
+
+async def test_parallel_projects_keep_separate_catalogues(tmp_path: Path) -> None:
+    from kama_claude.core.runtime import execution_directory
+
+    async def project(label: str) -> str:
+        root = tmp_path / label
+        roles = root / ".kama" / "agents"
+        roles.mkdir(parents=True)
+        (roles / "audit.toml").write_text(f'[agent]\ndescription="{label}"', "utf-8")
+        token = execution_directory.set(root)
+        try:
+            await asyncio.sleep(0)
+            tool, _, _ = _make_tool(root)
+            await asyncio.sleep(0)
+            return tool.description
+        finally:
+            execution_directory.reset(token)
+
+    first, second = await asyncio.gather(project("SHOP_A"), project("SHOP_B"))
+    assert "audit: SHOP_A" in first and "SHOP_B" not in first
+    assert "audit: SHOP_B" in second and "SHOP_A" not in second
+
+
+async def test_builtin_explorer_can_only_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from kama_claude.core.agents.loader import AgentProfileLoader
+
+    monkeypatch.setattr(AgentProfileLoader, "_directories", lambda self: (self._BUILTIN_DIR,))
+    provider = _make_provider()
+    tool, _, _ = _make_tool(tmp_path, provider)
+    result = await tool.invoke({
+        "description": "trace", "prompt": "locate the entry point", "subagent_type": "explorer",
+    })
+    assert not result.is_error
+    call = provider.chat.await_args.kwargs
+    assert {t["name"] for t in call["tool_schemas"]} == {"read_file", "list_dir"}
+    assert call["messages"][0] == {"role": "user", "content": "locate the entry point"}
 
 
 # 功能：前台模式下 spawn_agent 应阻塞直到子 agent 完成并返回其结果

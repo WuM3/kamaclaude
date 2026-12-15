@@ -335,7 +335,6 @@ class AgentRunner:
             and skill_name is None and (not resume or metadata.get("explicit_project_memory"))
         ):
             explicit = explicit_fact(goal)
-        project_memory = ""
         if session is not None and store is not None:
             run_path = store.runs_dir(session.id) / run_id
             # Manager 已先写入本轮 user 消息，所以 history 含“旧记录 + 当前这条问题”。
@@ -348,10 +347,6 @@ class AgentRunner:
                 keep=self._config.compaction.tool_result_keep,
                 truncate=False,
             )
-            if store.db is not None and not resume and explicit is None:
-                project_memory = await ProjectMemoryStore(store.db).reference(
-                    Path(session.project_dir), goal,
-                )
         else:
             run_path = self._runs_dir / run_id
             history = []
@@ -368,7 +363,6 @@ class AgentRunner:
             goal=goal,
             max_steps=self._config.agent.max_steps,
             prefill_messages=history,
-            project_memory=project_memory,
             system_prompt_override=system_prompt_override,
             global_context=load_context_file(
                 Path(os.environ.get("KAMA_GLOBAL_CONTEXT_FILE", "~/.kama/context.md")).expanduser()
@@ -444,6 +438,15 @@ class AgentRunner:
                         self._trace,
                         include_payload=self._config.trace.include_llm_payload,
                     )
+                if journal is not None and session is not None and not resume:
+                    use_fallback = (
+                        self._config.llm.memory_intent_fallback
+                        and session.mode == "chat" and skill_name is None
+                    )
+                    context.project_memory = await ProjectMemoryStore(journal.db).reference(
+                        Path(session.project_dir), goal,
+                        provider=provider if use_fallback else None, run_id=run_id,
+                    )
                 # 创建本次 Run 的任务管理器，再交给 _build_registry 中的任务工具。
                 # 例如 run_path=runs/r1，则任务卡由它保存到 runs/r1/.tasks/。
                 # 接着把登记好工具的 registry 交给 Loop，后面才能按名字取回工具对象。
@@ -496,6 +499,7 @@ class AgentRunner:
                     permission_namespace=f"{journal.db.instance_id}/{run_id}/{journal.version}"
                     if journal
                     else "",
+                    # 传递权限管理器
                     permission_manager=self._permission_manager,
                     session_id=session.id if session is not None else "",
                     compactor=Compactor(

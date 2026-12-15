@@ -401,15 +401,15 @@ EventBus 收到一个事件，就按注册顺序交给两个处理者：
 
 | 源码位置 | 只关注这个动作 |
 | --- | --- |
-| [CLI main.py](../src/kama_claude/cli/main.py) 第 40 行；[CLI run.py](../src/kama_claude/cli/commands/run.py) 第 74 行 | 接收目标，启动一次运行 |
-| [Runner](../src/kama_claude/core/runner.py) 第 43 行，重点第 69 行 | 准备运行，再把 context 交给 Loop |
-| [Loop](../src/kama_claude/core/loop.py) 第 44 行 | 把当前历史交给 Provider，等待模型回复 |
-| [Provider](../src/kama_claude/core/llm/provider.py) 第 70 行 | 请求模型服务，接收回复 |
-| [invoke_tool](../src/kama_claude/core/tools/invocation.py) 第 71、87 行 | 查到工具对象，等待其执行 |
-| [ReadFileTool](../src/kama_claude/core/tools/builtin/read_file.py) 第 40 行 | 实际取得文件内容并返回 ToolResult |
-| [Loop](../src/kama_claude/core/loop.py) 第 71 行；[ExecutionContext](../src/kama_claude/core/context.py) 第 27 行 | 把工具结果保存为下一轮输入 |
-| [Loop](../src/kama_claude/core/loop.py) 第 74 行；[Runner](../src/kama_claude/core/runner.py) 第 77 行 | 根据 end_turn 结束循环，随后完成运行收尾 |
-| [EventBus](../src/kama_claude/core/events/bus.py) 第 19 行 | 把每个事件交给打印器和写入器，处理后返回发布者 |
+| [CLI main.py](../../src/kama_claude/cli/main.py) 第 40 行；[CLI run.py](../../src/kama_claude/cli/commands/run.py) 第 74 行 | 接收目标，启动一次运行 |
+| [Runner](../../src/kama_claude/core/runner.py) 第 43 行，重点第 69 行 | 准备运行，再把 context 交给 Loop |
+| [Loop](../../src/kama_claude/core/loop.py) 第 44 行 | 把当前历史交给 Provider，等待模型回复 |
+| [Provider](../../src/kama_claude/core/llm/provider.py) 第 70 行 | 请求模型服务，接收回复 |
+| [invoke_tool](../../src/kama_claude/core/tools/invocation.py) 第 71、87 行 | 查到工具对象，等待其执行 |
+| [ReadFileTool](../../src/kama_claude/core/tools/builtin/read_file.py) 第 40 行 | 实际取得文件内容并返回 ToolResult |
+| [Loop](../../src/kama_claude/core/loop.py) 第 71 行；[ExecutionContext](../../src/kama_claude/core/context.py) 第 27 行 | 把工具结果保存为下一轮输入 |
+| [Loop](../../src/kama_claude/core/loop.py) 第 74 行；[Runner](../../src/kama_claude/core/runner.py) 第 77 行 | 根据 end_turn 结束循环，随后完成运行收尾 |
+| [EventBus](../../src/kama_claude/core/events/bus.py) 第 19 行 | 把每个事件交给打印器和写入器，处理后返回发布者 |
 
 可以用这段话串起整次操作：**CLI 接下读文件的目标；Runner 准备好这次运行；Loop 通过 Provider 问模型；模型要求读文件，Loop 安排本地工具执行；结果返回 Loop，写入 context，再通过 Provider 发给模型；模型给出最终答案，Loop 结束，Runner 收尾，CLI 退出。**
 

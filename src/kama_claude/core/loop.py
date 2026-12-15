@@ -23,7 +23,7 @@ from kama_claude.core.compact.budget import (
 )
 from kama_claude.core.context import ExecutionContext
 from kama_claude.core.events.bus import EventBus
-from kama_claude.core.llm.base import DEFAULT_SYSTEM_PROMPT, LLMProvider
+from kama_claude.core.llm.base import DEFAULT_SYSTEM_PROMPT, LLMProvider, build_system_prompt
 from kama_claude.core.llm.types import LlmResponse, ToolCallBlock, UsageStats
 from kama_claude.core.memory.learning import learn_from_run
 from kama_claude.core.tools.invocation import invoke_tool
@@ -78,7 +78,7 @@ class AgentLoop:
             # 只传本次新消息，不把已经恢复的旧历史重复写进 thread.jsonl。
             self._on_messages(messages)
 
-    def _step_system(self, context: ExecutionContext) -> str:
+    def _step_system(self, context: ExecutionContext, tools: list[dict[str, object]]) -> str:
         remaining = context.max_steps - context.step
         notice = (
             f"\n\nWork budget: current step {context.step}/{context.max_steps}; "
@@ -91,7 +91,7 @@ class AgentLoop:
                 "avoid new side investigations or repeated immediate background-result polls. "
                 "State unfinished work explicitly."
             )
-        return context.system_prompt(DEFAULT_SYSTEM_PROMPT) + notice
+        return context.system_prompt(build_system_prompt(tools)) + notice
 
     def _request_messages(
         self,
@@ -130,9 +130,9 @@ class AgentLoop:
         return messages, estimate_request_tokens(messages, system=system, tools=tools)
 
     async def _request_model(self, context: ExecutionContext) -> LlmResponse:
-        system = self._step_system(context)
         #取出名称、说明、参数格式，交给模型
         tools = self._registry.tool_schemas()
+        system = self._step_system(context, tools)
         limit = input_token_limit(self._provider)
         messages, estimated = self._request_messages(context, system, tools, limit)
         if estimated > limit:

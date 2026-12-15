@@ -4,7 +4,7 @@ import re
 
 from kama_claude.core.memory.model import COMMAND_LABELS, CONVENTION_LABELS
 
-_SCOPE = r"(?:这个仓库|本仓库|当前仓库|这个项目|本项目|当前项目)"
+_SCOPE = r"(?:在)?(?:这个仓库|本仓库|当前仓库|这个项目|本项目|当前项目)(?:里|中)?"
 _WHEN = r"(?:以后|今后|从现在起)"
 _REMEMBER = r"(?:请)?(?:记住|记下|更新项目记忆)"
 _DIRECTIVE = re.compile(
@@ -14,8 +14,15 @@ _DIRECTIVE = re.compile(
 )
 _VALUE = re.compile(
     r"^(?P<label>.*?)"
-    r"(?P<verb>统一使用|统一用|默认使用|默认用|更正为|改用|改成|改为|换成|使用|用|是|为)"
+    r"(?P<verb>统一使用|统一用|一律使用|一律用|默认使用|默认用|更正为|改用|改成|改为|换成|使用|用|是|为)"
     r"\s*(?P<value>.+)$"
+)
+# Only standalone, unambiguous values may bypass chat and overwrite saved memory.
+# Backtick-delimited literals are parsed separately so command arguments stay intact.
+_AMBIGUOUS_VALUE = re.compile(
+    r"[`，。；！？!?]|然后|并且|这次|本次|临时|暂时|还是|或者|是否|是不是|要不要"
+    r"|什么|哪(?:个|条|种)|怎么|如何|为什么|能否|可否|不要|不用"
+    r"|(?:吗|么|呢|吧|对不对|好不好|行不行|可不可以)$"
 )
 _COMMAND_PATTERNS = {
     "test_command": r"\b(?:pytest|unittest|vitest|jest)\b|\b(?:make|npm|pnpm|yarn|go|cargo|"
@@ -58,7 +65,7 @@ def explicit_fact(message: str) -> tuple[str, str] | None:
         if not quoted:
             return None
         value = quoted[1].strip()
-    elif re.search(r"[`，。；！？!?]|然后|并且|这次|本次", value):
+    elif _AMBIGUOUS_VALUE.search(value):
         return None
     if not value or len(value) > 560:
         return None
@@ -70,9 +77,12 @@ def explicit_fact(message: str) -> tuple[str, str] | None:
     if label in _RULE_LABELS:
         return _RULE_LABELS[label], f"{label} = {value}"
     if not label:
-        for key, pattern in _COMMAND_PATTERNS.items():
-            if re.search(pattern, value, re.IGNORECASE):
-                return key, value
+        matches = [
+            key for key, pattern in _COMMAND_PATTERNS.items()
+            if re.search(pattern, value, re.IGNORECASE)
+        ]
+        if len(matches) == 1:
+            return matches[0], value
         for key, pattern in _RULE_VALUES.items():
             if re.fullmatch(pattern, value, re.IGNORECASE):
                 return key, value

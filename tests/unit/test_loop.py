@@ -11,6 +11,7 @@ from kama_claude.core.events.bus import EventBus
 from kama_claude.core.llm.types import LlmResponse, ToolCallBlock
 from kama_claude.core.loop import AgentLoop
 from kama_claude.core.tools.base import BaseTool, ToolResult
+from kama_claude.core.tools.builtin.read_file import ReadFileTool
 from kama_claude.core.tools.registry import ToolRegistry
 
 # --- stubs -------------------------------------------------------------------
@@ -130,6 +131,7 @@ async def test_exhausted_budget_summarizes_existing_results_without_tools() -> N
     ]
     tools = ToolRegistry()
     tools.register(_EchoTool())
+    tools.register(ReadFileTool())
     persisted = []
     bus = EventBus()
     events = await _events(bus)
@@ -139,6 +141,9 @@ async def test_exhausted_budget_summarizes_existing_results_without_tools() -> N
     assert context.step == 1 and provider.chat.await_count == 2
     final_call = provider.chat.call_args_list[-1].kwargs
     assert final_call["tool_schemas"] == []
+    first_system = provider.chat.call_args_list[0].kwargs["system"]
+    assert "next_offset" in first_system and "write_file" not in first_system
+    assert "next_offset" not in final_call["system"]
     assert "已确认的证据" in final_call["messages"][0]["content"]
     assert len(final_call["messages"]) == 1
     assert "Budget is nearly exhausted" in provider.chat.call_args_list[0].kwargs["system"]

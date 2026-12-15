@@ -536,7 +536,7 @@ class TracingProvider:
         self._include_payload = include_payload
 ```
 
-调用模型前记录 `api_call`，正常返回后记录 `api_response`。下面是调用顺序示意，api_call_record / api_response_record 是说明用名字；实际源码在 chat() 中直接构造 TraceRecord，完整实现见 [trace/provider.py:34](../src/kama_claude/core/trace/provider.py#L34)：
+调用模型前记录 `api_call`，正常返回后记录 `api_response`。下面是调用顺序示意，api_call_record / api_response_record 是说明用名字；实际源码在 chat() 中直接构造 TraceRecord，完整实现见 [trace/provider.py:34](../../src/kama_claude/core/trace/provider.py#L34)：
 
 ```python
 async def chat(

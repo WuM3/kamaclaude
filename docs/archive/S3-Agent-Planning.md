@@ -141,7 +141,7 @@ S2 已经具备 daemon、IPC、EventBus 和 AgentLoop，以及 read_file。S3 �
 
 ## 一次 Run 是怎样启动的
 
-源码入口：[core/daemon.py:61](../src/kama_claude/core/daemon.py#L61)。`core/app.py` 是兼容旧导入的转接文件。下面是当前处理函数：
+源码入口：[core/daemon.py:61](../../src/kama_claude/core/daemon.py#L61)。`core/app.py` 是兼容旧导入的转接文件。下面是当前处理函数：
 
 ```python
 async def _agent_run_handler(self, params: dict[str, Any]) -> AgentRunResult:
@@ -204,7 +204,7 @@ sequenceDiagram
 
 ## AgentRunner 怎样接入 TaskManager
 
-源码入口：[runner.py:89](../src/kama_claude/core/runner.py#L89)。这些准备实际发生在 `run()` 中；`run_and_capture()` 调用 run 后，只提取状态和最终文字。下方 _build_registry 为等价整理，源码逐个登记同样的八个对象。
+源码入口：[runner.py:89](../../src/kama_claude/core/runner.py#L89)。这些准备实际发生在 `run()` 中；`run_and_capture()` 调用 run 后，只提取状态和最终文字。下方 _build_registry 为等价整理，源码逐个登记同样的八个对象。
 
 ```python
 # AgentRunner.run() 中的准备步骤节选；
@@ -303,7 +303,7 @@ class TaskManager:
             return task
 ```
 
-> **当前代码核对：**上面节选了当前构造函数和 create；依赖检查由 `_validate_dependencies()` 完成，保存由 `_save()` 完成，见 [manager.py](../src/kama_claude/core/task/manager.py)。
+> **当前代码核对：**上面节选了当前构造函数和 create；依赖检查由 `_validate_dependencies()` 完成，保存由 `_save()` 完成，见 [manager.py](../../src/kama_claude/core/task/manager.py)。
 
 ### 可以从三层理解"文件"
 
@@ -465,7 +465,7 @@ while not context.is_done():
         context.mark_failed("exceeded_max_steps")
 ```
 
-> **调用衔接：**`invoke_tool` 先按工具名从 Registry 取出对象，再调用它的 invoke。任务工具会调用 TaskManager；返回的 ToolResult 沿原路回到 Loop，再进入 messages。当前 LlmResponse 有 text 和 tool_calls，原稿的 response.content 写法已修正。参见 [loop.py:34](../src/kama_claude/core/loop.py#L34)。
+> **调用衔接：**`invoke_tool` 先按工具名从 Registry 取出对象，再调用它的 invoke。任务工具会调用 TaskManager；返回的 ToolResult 沿原路回到 Loop，再进入 messages。当前 LlmResponse 有 text 和 tool_calls，原稿的 response.content 写法已修正。参见 [loop.py:34](../../src/kama_claude/core/loop.py#L34)。
 
 ### 八个基础工具
 

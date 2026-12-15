@@ -1,6 +1,30 @@
 from __future__ import annotations
 
 from kama_claude.core.context import ExecutionContext
+from kama_claude.core.llm.base import DEFAULT_SYSTEM_PROMPT, build_system_prompt
+
+
+def test_prompt_follows_available_tools() -> None:
+    assert build_system_prompt([]) == DEFAULT_SYSTEM_PROMPT
+    tools = [{"name": name} for name in ("write_file", "task_create", "task_update", "task_get")]
+    prompt = build_system_prompt(tools)
+    assert "write_file" in prompt and "next_offset" not in prompt
+    assert "blocked_by" in prompt and "task_get" in prompt and "task_list" not in prompt
+    assert "task_update" not in build_system_prompt([{"name": "task_create"}])
+
+
+def test_custom_prompt_keeps_priority_and_project_context() -> None:
+    ctx = _make_ctx(system_prompt_override="custom", project_context="rules")
+    prompt = build_system_prompt([{"name": "write_file"}])
+    assert ctx.system_prompt(prompt) == "custom\n\n## Project Context\nrules"
+
+
+def test_delegation_depends_on_available_tools() -> None:
+    assert "run_in_background" not in build_system_prompt([{"name": "agent_result"}])
+    foreground = build_system_prompt([{"name": "spawn_agent"}])
+    assert "foreground" in foreground and "agent_result" not in foreground
+    parallel = build_system_prompt([{"name": "spawn_agent"}, {"name": "agent_result"}])
+    assert "run_in_background" in parallel and "agent_result" in parallel
 
 
 def _make_ctx(**kwargs) -> ExecutionContext:

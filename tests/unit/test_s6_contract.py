@@ -89,10 +89,11 @@ async def test_non_beneficial_compaction_keeps_history(tmp_path: Path, text: str
 
 
 @pytest.mark.parametrize("sdk_wrapped", [False, True])
+@pytest.mark.parametrize("with_tasks", [False, True])
 # 功能：原始网络错误及 SDK 包装错误均可恢复流，TUI 显示重试后的完整结果，水位不越界
 # 设计：首条流在片段后中断，第二条流成功，将真实 Provider 的事件直接送入真实 TUI 渲染器
 async def test_stream_retry_resets_partial_text(
-    monkeypatch: pytest.MonkeyPatch, sdk_wrapped: bool,
+    monkeypatch: pytest.MonkeyPatch, sdk_wrapped: bool, with_tasks: bool,
 ) -> None:
     error = (
         anthropic.APIConnectionError(request=httpx.Request("POST", "https://example.invalid"))
@@ -125,13 +126,16 @@ async def test_stream_retry_resets_partial_text(
 
     bus = EventBus()
     bus.subscribe(receive)
-    response = await AnthropicProvider("test-model", client).chat([], [], bus, "r", step=1)
+    tools = [{"name": name, "input_schema": {"type": "object"}}
+             for name in ("task_create", "task_update")] if with_tasks else []
+    response = await AnthropicProvider("test-model", client).chat([], tools, bus, "r", step=1)
     streams = [block for block in blocks if isinstance(block, LLMStreamBlock)]
     assert response.text == "完整回复" and len(streams) == 1
     assert streams[0]._text == "完整回复"
     assert [event.type for event in events].count("llm.stream_reset") == 1
     assert response.usage is not None and response.usage.context_pct == 1.0
-    assert "task_create" in client.messages.stream.call_args.kwargs["system"][0]["text"]
+    for call in client.messages.stream.call_args_list:
+        assert ("task_create" in call.kwargs["system"][0]["text"]) == with_tasks
 
 
 # 功能：用户取消模型等待时不会被当作网络错误继续重试
