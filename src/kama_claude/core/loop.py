@@ -176,7 +176,7 @@ class AgentLoop:
             await self._compactor.compact(context, self._provider)
 
     async def _budget_failure(self, context: ExecutionContext, exc: ContextBudgetExceeded) -> None:
-        context.mark_failed("context_budget_exceeded")
+        context.mark_failed(exc.reason)
         context.result = str(exc)
         await self._bus.publish(
             LlmTokenEvent(run_id=context.run_id, token=context.result, ts=_now())

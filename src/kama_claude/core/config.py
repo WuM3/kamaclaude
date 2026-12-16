@@ -37,6 +37,9 @@ class AgentConfig:
 class SubagentConfig:
     run_timeout_s: float = 600.0  # 前台、后台子 Loop 共用的总时限（含模型、工具、审批）
     result_wait_s: float = 60.0  # agent_result 默认在 Core 内等待，最多允许 90 秒
+    # 不设置时不限。并发按会话统计，0 关闭委派。Token 按根 Run 及其全部后代统计。
+    max_concurrent: int | None = None
+    max_total_tokens: int | None = None
 
 
 @dataclass
@@ -212,9 +215,17 @@ def _apply_toml(config: KamaConfig, data: dict[str, Any]) -> None:
         subagent = data["subagent"]
         if not isinstance(subagent, dict):
             raise SystemExit("Config error: [subagent] must be a table")
-        unknown_subagent = set(subagent) - {"run_timeout_s", "result_wait_s"}
+        unknown_subagent = set(subagent) - {
+            "run_timeout_s", "result_wait_s", "max_concurrent", "max_total_tokens",
+        }
         if unknown_subagent:
             raise SystemExit(f"Unknown [subagent] keys: {', '.join(sorted(unknown_subagent))}")
+        for key in ("max_concurrent", "max_total_tokens"):
+            if key in subagent:
+                value = subagent[key]
+                if type(value) is not int or not 0 <= value <= 2**63 - 1:
+                    raise SystemExit(f"Config error: subagent.{key} must be a nonnegative integer")
+                setattr(config.subagent, key, value)
         if "run_timeout_s" in subagent:
             config.subagent.run_timeout_s = _seconds(
                 subagent["run_timeout_s"], "subagent.run_timeout_s"
@@ -396,6 +407,16 @@ def _seconds(
 
 # 用 KAMA_* 环境变量覆盖 config 中对应字段（若变量已设置）
 def _apply_env(config: KamaConfig) -> None:
+    for key in ("max_concurrent", "max_total_tokens"):
+        name = f"KAMA_SUBAGENT_{key.upper()}"
+        raw = os.environ.get(name)
+        if raw is not None:
+            if (
+                not raw.isascii() or not raw.isdecimal() or len(raw) > 19
+                or int(raw) > 2**63 - 1
+            ):
+                raise SystemExit(f"Config error: {name} must be a nonnegative integer")
+            setattr(config.subagent, key, int(raw))
     if "KAMA_DATABASE" in os.environ:
         config.storage.database = os.environ["KAMA_DATABASE"]
     for name, target, attribute, allow_zero, maximum in (

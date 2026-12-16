@@ -40,6 +40,7 @@ from kama_claude.core.runtime import execution_directory, project_path
 from kama_claude.core.session.model import Session
 from kama_claude.core.session.store import SessionStore
 from kama_claude.core.skills.loader import SkillLoader
+from kama_claude.core.subagent.budget import BudgetedProvider
 from kama_claude.core.subagent.registry import BackgroundTaskRegistry
 from kama_claude.core.subagent.tool import AgentResultTool, SpawnAgentTool
 from kama_claude.core.task.manager import TaskManager
@@ -155,7 +156,10 @@ class AgentRunner:
         ]:
             if _ok(t.name):
                 registry.register(t)
-        if provider is not None and bus is not None and run_id is not None:
+        if (
+            provider is not None and bus is not None and run_id is not None
+            and self._config.subagent.max_concurrent != 0
+        ):
             runs_dir = child_runs_dir or self._runs_dir
             if _ok("spawn_agent"):
                 # 保存“创建子任务的工具”到 registry；此刻没有子 Run，模型调用它的 invoke 才创建。
@@ -204,9 +208,11 @@ class AgentRunner:
         saved = store.db.get_run(str(row["id"]))
         assert saved is not None
         meta = saved["metadata"]
-        provider = self._provider or AnthropicProvider(
+        provider: LLMProvider = self._provider or AnthropicProvider(
             meta.get("model") or self._config.llm.default_model
         )
+        if (limit := meta["subagent"].get("max_total_tokens")) is not None:
+            provider = BudgetedProvider(provider, meta["root_run_id"], limit, store.db)
         parent = RunJournal(store.db, session.id, str(saved["parent_run_id"]))
         tool = SpawnAgentTool(
             provider,
@@ -438,6 +444,10 @@ class AgentRunner:
                         self._trace,
                         include_payload=self._config.trace.include_llm_payload,
                     )
+                budget = None
+                if (limit := self._config.subagent.max_total_tokens) is not None:
+                    budget = BudgetedProvider(provider, run_id, limit)
+                    provider = budget
                 if journal is not None and session is not None and not resume:
                     use_fallback = (
                         self._config.llm.memory_intent_fallback
@@ -484,11 +494,14 @@ class AgentRunner:
                             "tool_names": [t["name"] for t in registry.tool_schemas()],
                             "compaction": asdict(self._config.compaction),
                             "subagent": asdict(self._config.subagent),
+                            **({"budget_tokens": budget.local_tokens} if budget else {}),
                             "finalize_timeout_s": self._config.agent.finalize_timeout_s,
                             "skill_name": skill_name,
                             "skill_arguments": skill_arguments,
                         },
                     )
+                    if budget is not None:
+                        budget.db = journal.db
                 # 本轮用户问题到这里才创建 Loop；同一 Session 的下一条新问题会另建一个。
                 loop = AgentLoop(
                     provider,

@@ -14,7 +14,11 @@ MAX_OUTPUT_TOKENS = 8_192
 
 
 class ContextBudgetExceeded(RuntimeError):
-    pass
+    reason = "context_budget_exceeded"
+
+
+class RunBudgetExceeded(ContextBudgetExceeded):
+    reason = "run_token_budget_exceeded"
 
 
 def input_token_limit(provider: LLMProvider) -> int:

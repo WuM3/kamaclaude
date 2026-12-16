@@ -1,5 +1,7 @@
 # KamaClaude 项目记忆标注与评测
 
+查看多 Agent 实验时，可以先读[自主委派与摘要交接](delegation-report.md)，再看[并发与预算对照](../docs/多智能体资源预算.md)。在项目根目录激活虚拟环境后执行 `python evals/delegation_summary.py` 可以离线复核全部委派记录。
+
 先看[优化说明](../docs/项目记忆检索与意图识别优化.md)，再读[两版逐题对照](report.md)和[真实 Agent 轨迹复核](trace_review.md)。两套题分别回答“程序选对了记忆吗”和“模型拿到这些信息后把任务做对了吗”。
 
 ## 一条样本怎么标

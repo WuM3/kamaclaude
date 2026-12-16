@@ -12,12 +12,14 @@ from unittest.mock import patch
 import anthropic
 
 from kama_claude.core.agents.loader import AgentProfileLoader
-from kama_claude.core.config import get_config
+from kama_claude.core.config import SubagentConfig, get_config
 from kama_claude.core.context import ExecutionContext
 from kama_claude.core.events.bus import EventBus
+from kama_claude.core.llm.base import build_system_prompt
 from kama_claude.core.llm.provider import AnthropicProvider
 from kama_claude.core.loop import AgentLoop
 from kama_claude.core.runtime import execution_directory
+from kama_claude.core.subagent.budget import BudgetedProvider
 from kama_claude.core.subagent.registry import BackgroundTaskRegistry
 from kama_claude.core.subagent.tool import AgentResultTool, SpawnAgentTool
 from kama_claude.core.tools.builtin.list_dir import ListDirTool
@@ -86,6 +88,12 @@ HISTORY = [
 PAIRS = {"simple": ("solo", "auto"), "audit": ("solo", "auto"), "handoff": ("none", "summary")}
 PAIRS["survey"] = ("solo", "auto")
 PAIRS["review"] = ("solo", "auto")
+RESOURCE_MODES = {
+    "auto": SubagentConfig(),
+    "one_slot": SubagentConfig(max_concurrent=1),
+    "budget_12k": SubagentConfig(max_total_tokens=12_000),
+    "solo_12k": SubagentConfig(max_concurrent=0, max_total_tokens=12_000),
+}
 
 
 def readonly():
@@ -141,9 +149,35 @@ class Meter:
         return answer
 
 
-async def once(provider, case, mode, trial):
+def coordination_prompt(registry):
+    # Keep the rejected experimental wording reproducible without changing the default prompt.
+    base = build_system_prompt(registry.tool_schemas())
+    old = (
+        "independent investigations across directories, delegate one per explorer. "
+        "Keep a single writer. Check the evidence without repeating completed work."
+    )
+    parallel = "Parallel work: run_in_background=true, then agent_result for each run."
+    if old not in base or parallel not in base:
+        raise ValueError("Delegation prompt changed, review the experimental wording")
+    return base.replace(
+        old,
+        "independent investigations, keep one part local and delegate disjoint parts "
+        "to explorers. Keep a single writer. Recheck only missing or conflicting evidence.",
+    ).replace(
+        parallel,
+        "Parallel work: run_in_background=true. Do not read files assigned to active "
+        "explorers. Collect each agent_result before deciding what remains.",
+    )
+
+
+async def once(provider, case, mode, trial, *, coordination=False):
     request, expected = REQUESTS[case]
     meter, bus, tasks = Meter(provider), EventBus(), BackgroundTaskRegistry()
+    config = RESOURCE_MODES.get(mode, SubagentConfig())
+    model = (
+        BudgetedProvider(meter, "parent", config.max_total_tokens)
+        if config.max_total_tokens is not None else meter
+    )
     errors = []
 
     async def collect(event):
@@ -160,9 +194,12 @@ async def once(provider, case, mode, trial):
             (root / path).write_text(data, encoding="utf-8")
         token = execution_directory.set(root)
         registry = readonly()
-        if mode != "solo":
+        if mode != "solo" and config.max_concurrent != 0:
             registry.register(
-                FixtureSpawn(meter, bus, "parent", None, 5, tasks, Path(tmp) / "runs", "bench")
+                FixtureSpawn(
+                    model, bus, "parent", None, 5, tasks, Path(tmp) / "runs", "bench",
+                    subagent_config=config,
+                )
             )
             registry.register(AgentResultTool(tasks))
         if case == "handoff":
@@ -172,10 +209,12 @@ async def once(provider, case, mode, trial):
             }[mode]
         history = HISTORY + [{"role": "user", "content": request}] if case == "handoff" else []
         ctx = ExecutionContext("parent", request, 9, prefill_messages=history)
+        if coordination:
+            ctx.system_prompt_override = coordination_prompt(registry)
         start = time.monotonic()
         try:
             async with asyncio.timeout(150):
-                await AgentLoop(meter, registry, bus).run(ctx)
+                await AgentLoop(model, registry, bus).run(ctx)
                 for task, _ in tasks.all():
                     await task
         finally:
@@ -215,6 +254,8 @@ async def once(provider, case, mode, trial):
             mode=mode,
             trial=trial,
             passed=ok and required <= reads,
+            reason=ctx.reason,
+            background_failures=[child.reason for _, child in tasks.all() if child.reason],
             errors=errors,
             children=len(children),
             tokens=total,
@@ -224,14 +265,17 @@ async def once(provider, case, mode, trial):
         )
 
 
-async def compare(dest, repeats, cases, resume):
+async def compare(dest, repeats, cases, resume, resources=False, coordination=False):
     model = get_config().llm.default_model
+    variant = "coordination" if coordination else "resources" if resources else "default"
     completed = set()
     if resume:
         for line in dest.read_text("utf-8").splitlines():
             record = json.loads(line)
             if record["model"] != model:
                 raise ValueError("Cannot resume with another model")
+            if record.get("variant", "default") != variant:
+                raise ValueError("Cannot resume with another experiment")
             completed.add((record["case"], record["mode"], record["trial"]))
     provider = AnthropicProvider(model, client=anthropic.AsyncAnthropic(timeout=25, max_retries=1))
     # Never expose personal or repository profiles to the benchmark.
@@ -241,12 +285,15 @@ async def compare(dest, repeats, cases, resume):
     ):
         for trial in range(1, repeats + 1):
             for case in cases:
-                for mode in PAIRS[case][:: 1 if trial % 2 else -1]:
+                modes = tuple(RESOURCE_MODES) if resources else PAIRS[case]
+                if coordination:
+                    modes = ("auto", "budget_12k")
+                for mode in modes[:: 1 if trial % 2 else -1]:
                     if (case, mode, trial) in completed:
                         continue
-                    row = await once(provider, case, mode, trial)
+                    row = await once(provider, case, mode, trial, coordination=coordination)
                     print(
-                        json.dumps({"model": model, **row}, ensure_ascii=False),
+                        json.dumps({"model": model, "variant": variant, **row}, ensure_ascii=False),
                         file=out,
                         flush=True,
                     )
@@ -262,6 +309,12 @@ if __name__ == "__main__":
         "--resume", action="store_true", help="Skip all recorded trials, including failures"
     )
     parser.add_argument("--repeats", type=int, choices=(1, 2, 3), default=2)
-    parser.add_argument("--cases", nargs="+", choices=PAIRS, default=list(PAIRS))
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--cases", nargs="+", choices=PAIRS, default=list(PAIRS))
+    group.add_argument("--resources", action="store_true", help="Test limits on the review task")
+    group.add_argument("--coordination", action="store_true", help="Retest delegated work only")
     args = parser.parse_args()
-    asyncio.run(compare(args.live, args.repeats, args.cases, args.resume))
+    cases = ["review"] if args.resources or args.coordination else args.cases
+    asyncio.run(compare(
+        args.live, args.repeats, cases, args.resume, args.resources, args.coordination,
+    ))

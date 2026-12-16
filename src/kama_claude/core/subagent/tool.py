@@ -312,8 +312,16 @@ class SpawnAgentTool(BaseTool):
                     # 参数名在这里变成 loop/context，但实参仍是上面传入的 child_loop/child_context。
                     # 子循环结束后先在此收尾，再回 invoke；不会直接回到父 Runner。
                     # 前台和后台都走这里。时限包含模型等待、工具执行、权限审批和最终总结。
-                    async with asyncio.timeout(self._subagent.run_timeout_s):
-                        await loop.run(context)
+                    with self._task_registry.child_slot(self._subagent.max_concurrent) as allowed:
+                        if not allowed:
+                            context.mark_failed("subagent_concurrency_limit")
+                            context.result = (
+                                "Finish this work directly or collect existing agents' results "
+                                "before delegating more work."
+                            )
+                        else:
+                            async with asyncio.timeout(self._subagent.run_timeout_s):
+                                await loop.run(context)
                 except TimeoutError:
                     # asyncio.timeout 先取消 Loop，再转成 TimeoutError；覆盖临时的 cancelled。
                     context.mark_failed("timeout")
@@ -463,6 +471,10 @@ class SpawnAgentTool(BaseTool):
             parent = db.get_run(self._parent_run_id)
             metadata = {
                 "goal": p.prompt,
+                "root_run_id": (
+                    parent["metadata"].get("root_run_id", self._parent_run_id)
+                    if parent else self._parent_run_id
+                ),
                 "context_mode": p.context_mode,
                 "description": p.description,
                 "background": p.run_in_background,

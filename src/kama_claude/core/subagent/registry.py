@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -16,8 +17,21 @@ class BackgroundTaskRegistry:
     def __init__(self, *, database: Database | None = None, session_id: str = "") -> None:
         self._tasks: dict[str, tuple[asyncio.Task[None], ExecutionContext]] = {}
         self._closing = False
+        self._active = 0
         self.database, self.session_id = database, session_id
         self.resumer: Callable[[str], Awaitable[None]] | None = None
+
+    @contextmanager
+    def child_slot(self, limit: int | None) -> Iterator[bool]:
+        # 同一事件循环中检查和占位之间没有 await。嵌套调用不能排队等自己的父任务。
+        if limit is not None and self._active >= limit:
+            yield False
+            return
+        self._active += 1
+        try:
+            yield True
+        finally:
+            self._active -= 1
 
     def persisted(self, run_id: str) -> dict[str, Any] | None:
         # Core 重启后内存 Task 可能不存在，仍可查数据库中的后台子任务结果。

@@ -61,6 +61,13 @@ class RunJournal:
                 )
             elif row[0] != self.db.instance_id:
                 raise OwnershipError("run is not owned by this Core; use run.resume")
+            elif "budget_tokens" in metadata:
+                # 恢复期间后台子任务可能刚完成计费，保留数据库中的最新总量。
+                conn.execute(
+                    "UPDATE runs SET metadata=json_set(?, '$.budget_tokens', "
+                    "coalesce(json_extract(metadata,'$.budget_tokens'), ?)) WHERE id=?",
+                    (dumps(metadata), metadata["budget_tokens"], self.run_id),
+                )
             else:
                 conn.execute(
                     "UPDATE runs SET metadata=? WHERE id=?", (dumps(metadata), self.run_id)
